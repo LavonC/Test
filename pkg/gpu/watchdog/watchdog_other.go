@@ -3,14 +3,22 @@
 package watchdog
 
 import (
+	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
 
 func isInputTelemetrySupported() bool {
-	return false
+	if os.Getenv("DISPLAY") == "" {
+		return false
+	}
+	_, err := exec.LookPath("xprintidle")
+	return err == nil
 }
 
 // Start begins the polling loop on Linux/macOS.
@@ -25,10 +33,62 @@ func (w *Watchdog) Start() {
 	go w.pollLoop()
 }
 
+// applyLinuxTick evaluates a single polling tick while holding w.mu.
+// Caller must check w.state != StateStopped before calling.
+func (w *Watchdog) applyLinuxTick(now time.Time, onBattery bool, batteryPct uint8, hasInputTelemetry bool, userIdle time.Duration, acRestoredAt *time.Time) (invokePause bool, pauseReason string, invokeResume bool, onPauseFn func(string), onResumeFn func()) {
+	w.status.InputTelemetryAvailable = hasInputTelemetry
+	w.status.OnBattery = onBattery
+	w.status.BatteryPercent = batteryPct
+	if hasInputTelemetry {
+		w.status.UserIdleDuration = userIdle
+		w.status.UserActive = userIdle < w.cfg.UserActiveThreshold
+	} else {
+		w.status.UserIdleDuration = 0
+		w.status.UserActive = false
+	}
+
+	if onBattery && !w.cfg.IgnoreBattery {
+		*acRestoredAt = time.Time{}
+		w.status.SustainedIdlePeriod = 0
+		if w.state == StateRunning {
+			w.state = StatePausedBattery
+			w.status.State = StatePausedBattery
+			w.status.LastPauseReason = "Host switched to battery power"
+			w.status.LastPauseTime = now
+			if w.onPause != nil {
+				return true, w.status.LastPauseReason, false, w.onPause, nil
+			}
+		}
+		return false, "", false, nil, nil
+	}
+
+	if !onBattery && w.state == StatePausedBattery {
+		if acRestoredAt.IsZero() {
+			*acRestoredAt = now
+		}
+		elapsed := now.Sub(*acRestoredAt)
+		w.status.SustainedIdlePeriod = elapsed
+		if elapsed >= w.cfg.ResumeGracePeriod {
+			w.state = StateRunning
+			w.status.State = StateRunning
+			*acRestoredAt = time.Time{}
+			if w.onResume != nil {
+				return false, "", true, nil, w.onResume
+			}
+		}
+		return false, "", false, nil, nil
+	}
+
+	*acRestoredAt = time.Time{}
+	return false, "", false, nil, nil
+}
+
 func (w *Watchdog) pollLoop() {
 	defer close(w.doneChan)
 	ticker := time.NewTicker(w.cfg.PollInterval)
 	defer ticker.Stop()
+
+	var acRestoredAt time.Time
 
 	for {
 		select {
@@ -36,40 +96,78 @@ func (w *Watchdog) pollLoop() {
 			return
 		case <-ticker.C:
 			onBattery := w.queryLinuxBattery()
+			batteryPct := linuxBatteryPercent("/sys/class/power_supply")
+			userIdle, hasInput := queryXPrintIdle()
+			now := time.Now()
+
 			w.mu.Lock()
-			w.status.InputTelemetryAvailable = false
-			w.status.OnBattery = onBattery
-			if onBattery && !w.cfg.IgnoreBattery {
-				if w.state == StateRunning {
-					w.state = StatePausedBattery
-					w.status.State = StatePausedBattery
-					w.status.LastPauseReason = "Host switched to battery power"
-					w.status.LastPauseTime = time.Now()
-					reason := w.status.LastPauseReason
-					cb := w.onPause
-					w.mu.Unlock()
-					if cb != nil {
-						cb(reason)
-					}
-					continue
-				}
-			} else if !onBattery && w.state == StatePausedBattery {
-				w.state = StateRunning
-				w.status.State = StateRunning
-				cb := w.onResume
+			if w.state == StateStopped {
 				w.mu.Unlock()
-				if cb != nil {
-					cb()
-				}
-				continue
+				return
 			}
+			invokePause, pauseReason, invokeResume, pauseFn, resumeFn := w.applyLinuxTick(
+				now, onBattery, batteryPct, hasInput, userIdle, &acRestoredAt,
+			)
 			w.mu.Unlock()
+
+			if invokePause {
+				pauseFn(pauseReason)
+			} else if invokeResume {
+				resumeFn()
+			}
 		}
 	}
 }
 
 func (w *Watchdog) queryLinuxBattery() bool {
 	return isLinuxOnBattery("/sys/class/power_supply")
+}
+
+func queryXPrintIdle() (time.Duration, bool) {
+	if os.Getenv("DISPLAY") == "" {
+		return 0, false
+	}
+	path, err := exec.LookPath("xprintidle")
+	if err != nil {
+		return 0, false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, path).Output()
+	if err != nil {
+		return 0, false
+	}
+	ms, err := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
+	if err != nil || ms < 0 {
+		return 0, false
+	}
+	return time.Duration(ms) * time.Millisecond, true
+}
+
+func linuxBatteryPercent(baseDir string) uint8 {
+	matches, err := filepath.Glob(filepath.Join(baseDir, "BAT*", "capacity"))
+	if err != nil || len(matches) == 0 {
+		return 100
+	}
+	sort.Strings(matches)
+	for _, p := range matches {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		v, err := strconv.Atoi(strings.TrimSpace(string(data)))
+		if err != nil {
+			continue
+		}
+		if v < 0 {
+			return 0
+		}
+		if v > 100 {
+			return 100
+		}
+		return uint8(v)
+	}
+	return 100
 }
 
 func isLinuxOnBattery(baseDir string) bool {

@@ -17,7 +17,10 @@ import (
 	"github.com/unicompute/obj1/internal/capbuf"
 )
 
-const managedContainerLabel = "unicompute.managed=true"
+const (
+	managedContainerLabel = "unicompute.managed=true"
+	ownerLabelKey         = "unicompute.owner"
+)
 
 // Config controls the sandbox limits. Use conservative defaults for code from
 // other peers; increase these only for a fleet you trust.
@@ -27,6 +30,10 @@ type Config struct {
 	MaxConcurrent  int
 	MemoryLimit    string
 	CPULimit       string
+	// OwnerID scopes container labels and orphan reaping to a specific node/executor
+	// instance so multiple local workers do not reap each other's containers.
+	// Defaults to a random per-executor ID if unset.
+	OwnerID string
 	// Images optionally overrides the default container image per language
 	// (keys: "c", "cpp", "python"), e.g. to pin immutable @sha256:... digests.
 	Images map[string]string
@@ -58,6 +65,15 @@ func NewDockerExecutor(cfg Config) *DockerExecutor {
 	if cfg.CPULimit == "" {
 		cfg.CPULimit = "1.0"
 	}
+	cfg.OwnerID = strings.TrimSpace(cfg.OwnerID)
+	if cfg.OwnerID == "" {
+		var random [8]byte
+		if _, err := rand.Read(random[:]); err == nil {
+			cfg.OwnerID = "exec-" + hex.EncodeToString(random[:])
+		} else {
+			cfg.OwnerID = fmt.Sprintf("exec-%d", time.Now().UnixNano())
+		}
+	}
 	if len(cfg.Images) > 0 {
 		normalized := make(map[string]string, len(cfg.Images))
 		for k, v := range cfg.Images {
@@ -72,6 +88,11 @@ func NewDockerExecutor(cfg Config) *DockerExecutor {
 		cfg.Images = nil
 	}
 	return &DockerExecutor{cfg: cfg, slots: make(chan struct{}, cfg.MaxConcurrent)}
+}
+
+// OwnerID returns the owner label value applied to containers launched by this executor.
+func (e *DockerExecutor) OwnerID() string {
+	return e.cfg.OwnerID
 }
 
 func (e *DockerExecutor) memoryLimitForLang(language string) string {
@@ -305,6 +326,7 @@ func (e *DockerExecutor) buildDockerArgsForLang(language, containerName, absDir,
 		"run", "--rm", "-i",
 		"--pull=never",
 		"--label", managedContainerLabel,
+		"--label", ownerLabelKey + "=" + e.cfg.OwnerID,
 		"--name", containerName,
 		"--network", "none",
 		"--ipc", "none",
@@ -364,10 +386,18 @@ func CheckDocker(ctx context.Context) error {
 	return nil
 }
 
-// ReapOrphanedContainers removes any leftover containers carrying the
-// unicompute.managed=true label.
-func ReapOrphanedContainers(ctx context.Context) error {
-	listCmd := exec.CommandContext(ctx, "docker", "ps", "-aq", "--filter", "label="+managedContainerLabel)
+// ReapOrphanedContainers removes any leftover containers carrying both
+// unicompute.managed=true and unicompute.owner=<ownerID>.
+func ReapOrphanedContainers(ctx context.Context, ownerID string) error {
+	ownerID = strings.TrimSpace(ownerID)
+	if ownerID == "" {
+		return errors.New("ownerID is required to reap orphaned containers")
+	}
+	listCmd := exec.CommandContext(
+		ctx, "docker", "ps", "-aq",
+		"--filter", "label="+managedContainerLabel,
+		"--filter", "label="+ownerLabelKey+"="+ownerID,
+	)
 	var stderr bytes.Buffer
 	listCmd.Stderr = &stderr
 	out, err := listCmd.Output()

@@ -3,6 +3,7 @@ package hipify
 
 import (
 	"bufio"
+	"io"
 	"regexp"
 	"strings"
 )
@@ -49,25 +50,30 @@ type CompatibilityReport struct {
 
 var (
 	// Warp-level 32-thread intrinsics and patterns
-	reWarpSync = regexp.MustCompile(`\b(__shfl_sync|__shfl_up_sync|__shfl_down_sync|__shfl_xor_sync|__any_sync|__all_sync|__ballot_sync|__activemask)\b`)
-	reWarpMod  = regexp.MustCompile(`threadIdx\.[xyz]\s*%\s*32`)
+	reWarpSync   = regexp.MustCompile(`\b(__shfl_sync|__shfl_up_sync|__shfl_down_sync|__shfl_xor_sync|__any_sync|__all_sync|__ballot_sync|__activemask|__syncwarp)\b`)
+	reLegacyWarp = regexp.MustCompile(`\b(__shfl|__shfl_up|__shfl_down|__shfl_xor|__ballot|__any|__all)\s*\(`)
+	reWarpMask   = regexp.MustCompile(`0x[fF]{8}\b`)
+	reWarpMod    = regexp.MustCompile(`threadIdx\.[xyz]\s*%\s*32`)
 
 	// Inline PTX assembly
-	reInlinePTX = regexp.MustCompile(`\b(asm\s+volatile\b|asm\s*\()`)
+	reInlinePTX = regexp.MustCompile(`\b(asm\s+volatile\b|asm\s*\(|__asm__\b|__asm\b)`)
 
 	// Proprietary CUDA libraries
-	reProprietaryLib = regexp.MustCompile(`\b(cudnn\.h|cublas_v2\.h|nvjpeg\.h|tensorrt|nvinfer\.h|curand_kernel\.h)\b`)
+	reProprietaryLib = regexp.MustCompile(`\b(cudnn\.h|cublas_v2\.h|cublasLt\.h|cufft\.h|cusolverDn\.h|cusparse\.h|nvjpeg\.h|tensorrt|nvinfer\.h|curand_kernel\.h)\b`)
 
 	// Kernel launch syntax (used to detect dynamic parallelism inside device code)
-	reKernelLaunch = regexp.MustCompile(`<<<\s*[^>]+,\s*[^>]+>>>`)
+	reKernelLaunch    = regexp.MustCompile(`<<<\s*[^>]+,\s*[^>]+>>>`)
+	reDeviceQualifier = regexp.MustCompile(`\b(__device__|__global__)\b`)
 )
 
 // stripCommentsForLine removes // line comments and /* ... */ block comments from a line
-// while preserving multi-line block comment state across lines and ignoring comment markers inside string literals.
+// while preserving multi-line block comment state across lines and ignoring comment markers
+// inside double-quoted string literals and single-quoted character literals.
 func stripCommentsForLine(line string, inBlockComment bool) (string, bool) {
 	var out strings.Builder
 	out.Grow(len(line))
 	inString := false
+	inChar := false
 	escaped := false
 
 	for i := 0; i < len(line); i++ {
@@ -92,9 +98,25 @@ func stripCommentsForLine(line string, inBlockComment bool) (string, bool) {
 			}
 			continue
 		}
+		if inChar {
+			out.WriteByte(ch)
+			if escaped {
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else if ch == '\'' {
+				inChar = false
+			}
+			continue
+		}
 
 		if ch == '"' {
 			inString = true
+			out.WriteByte(ch)
+			continue
+		}
+		if ch == '\'' {
+			inChar = true
 			out.WriteByte(ch)
 			continue
 		}
@@ -115,6 +137,53 @@ func stripCommentsForLine(line string, inBlockComment bool) (string, bool) {
 	return out.String(), inBlockComment
 }
 
+// stripStringAndCharLiterals blanks the contents of string and character literals
+// so structural scanning for braces and semicolons ignores literals like printf("{").
+func stripStringAndCharLiterals(line string) string {
+	var out strings.Builder
+	out.Grow(len(line))
+	inString := false
+	inChar := false
+	escaped := false
+
+	for i := 0; i < len(line); i++ {
+		ch := line[i]
+		if inString {
+			if escaped {
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inString = false
+			}
+			continue
+		}
+		if inChar {
+			if escaped {
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else if ch == '\'' {
+				inChar = false
+			}
+			continue
+		}
+		if ch == '"' {
+			inString = true
+			out.WriteByte(' ')
+			continue
+		}
+		if ch == '\'' {
+			inChar = true
+			out.WriteByte(' ')
+			continue
+		}
+		out.WriteByte(ch)
+	}
+
+	return out.String()
+}
+
 // AnalyzeCUDASource performs static analysis on CUDA C++ code to check portability to AMD GPUs.
 func AnalyzeCUDASource(source string) CompatibilityReport {
 	report := CompatibilityReport{
@@ -124,108 +193,144 @@ func AnalyzeCUDASource(source string) CompatibilityReport {
 		Issues:             make([]CompatibilityIssue, 0),
 	}
 
-	scanner := bufio.NewScanner(strings.NewReader(source))
+	reader := bufio.NewReader(strings.NewReader(source))
 	lineNum := 0
 	inBlockComment := false
 	inDeviceFunc := false
 	deviceBraceDepth := 0
 	deviceBraceSeen := false
 
-	for scanner.Scan() {
+	for {
+		rawLine, err := reader.ReadString('\n')
+		if err == io.EOF && len(rawLine) == 0 {
+			break
+		}
+		rawLine = strings.TrimRight(rawLine, "\r\n")
 		lineNum++
-		rawLine := scanner.Text()
+
 		line, nextBlockComment := stripCommentsForLine(rawLine, inBlockComment)
 		inBlockComment = nextBlockComment
 		trimmed := strings.TrimSpace(line)
 
 		// Skip empty/comment-only lines
-		if trimmed == "" {
-			continue
-		}
+		if trimmed != "" {
+			codeNoLiterals := stripStringAndCharLiterals(line)
 
-		// Track device / global function contexts
-		if strings.Contains(line, "__device__") || strings.Contains(line, "__global__") {
-			inDeviceFunc = true
-			deviceBraceSeen = false
-			deviceBraceDepth = 0
-		}
-
-		if inDeviceFunc {
-			openCount := strings.Count(line, "{")
-			closeCount := strings.Count(line, "}")
-			if openCount > 0 {
-				deviceBraceSeen = true
+			// Track device / global function contexts
+			if reDeviceQualifier.MatchString(codeNoLiterals) {
+				inDeviceFunc = true
+				deviceBraceSeen = false
+				deviceBraceDepth = 0
 			}
-			deviceBraceDepth += openCount - closeCount
+
+			if inDeviceFunc {
+				openCount := strings.Count(codeNoLiterals, "{")
+				closeCount := strings.Count(codeNoLiterals, "}")
+				if openCount > 0 {
+					deviceBraceSeen = true
+				}
+				deviceBraceDepth += openCount - closeCount
+			}
+
+			// 1. Check for Warp-level intrinsics and 32-thread assumptions
+			if match := reWarpSync.FindString(codeNoLiterals); match != "" {
+				report.HasWarpAssumptions = true
+				report.TargetAMDSupported = false
+				report.Issues = append(report.Issues, CompatibilityIssue{
+					LineNumber:  lineNum,
+					Construct:   match,
+					Severity:    SeverityError,
+					Reason:      "NVIDIA 32-thread warp intrinsic does not map safely to AMD CDNA/GCN 64-thread wavefronts (while RDNA supports Wave32/Wave64, hardcoding 32-thread assumptions breaks CDNA/Wave64 execution).",
+					Remediation: "Use vendor-neutral ONNX Runtime graph export or rewrite with cooperative_groups / warpSize-aware intrinsics.",
+				})
+			} else if match := reLegacyWarp.FindString(codeNoLiterals); match != "" {
+				report.HasWarpAssumptions = true
+				report.TargetAMDSupported = false
+				report.Issues = append(report.Issues, CompatibilityIssue{
+					LineNumber:  lineNum,
+					Construct:   strings.TrimSpace(strings.TrimSuffix(match, "(")),
+					Severity:    SeverityError,
+					Reason:      "Legacy NVIDIA 32-thread warp intrinsic breaks on AMD CDNA/GCN 64-thread wavefronts (RDNA supports Wave32/Wave64, so hardcoding 32-thread assumptions breaks CDNA/Wave64 execution).",
+					Remediation: "Use vendor-neutral ONNX Runtime graph export or rewrite with warpSize-aware cooperative_groups.",
+				})
+			}
+
+			if match := reWarpMask.FindString(codeNoLiterals); match != "" {
+				report.HasWarpAssumptions = true
+				report.TargetAMDSupported = false
+				report.Issues = append(report.Issues, CompatibilityIssue{
+					LineNumber:  lineNum,
+					Construct:   match,
+					Severity:    SeverityError,
+					Reason:      "32-bit full warp mask (0xffffffff) assumes 32-thread warps and breaks AMD CDNA/GCN 64-thread wavefronts (while RDNA supports Wave32/Wave64, hardcoding 32-thread masks breaks CDNA/Wave64 execution).",
+					Remediation: "Replace hardcoded 32-bit warp masks with warpSize-aware logic or export to portable ONNX.",
+				})
+			}
+
+			if match := reWarpMod.FindString(codeNoLiterals); match != "" {
+				report.HasWarpAssumptions = true
+				report.TargetAMDSupported = false
+				report.Issues = append(report.Issues, CompatibilityIssue{
+					LineNumber:  lineNum,
+					Construct:   match,
+					Severity:    SeverityError,
+					Reason:      "Hardcoded modulo 32 indexing assumes 32-thread warps, causing out-of-bounds or race conditions on AMD CDNA/GCN 64-thread wavefronts (RDNA supports Wave32/Wave64, so hardcoding 32 breaks CDNA/Wave64 execution).",
+					Remediation: "Index using warpSize variable or export model to portable ONNX capsule.",
+				})
+			}
+
+			// 2. Check for Inline PTX assembly
+			if match := reInlinePTX.FindString(codeNoLiterals); match != "" {
+				report.HasInlinePTX = true
+				report.TargetAMDSupported = false
+				report.Issues = append(report.Issues, CompatibilityIssue{
+					LineNumber:  lineNum,
+					Construct:   match,
+					Severity:    SeverityError,
+					Reason:      "NVIDIA Parallel Thread Execution (PTX) assembly cannot be compiled by AMD ROCm/HIP compiler.",
+					Remediation: "Replace inline PTX with portable C++ math intrinsics or export to ONNX.",
+				})
+			}
+
+			// 3. Check for Proprietary CUDA closed-source headers
+			if match := reProprietaryLib.FindString(line); match != "" {
+				report.HasProprietaryLibs = true
+				report.TargetAMDSupported = false
+				report.Issues = append(report.Issues, CompatibilityIssue{
+					LineNumber:  lineNum,
+					Construct:   match,
+					Severity:    SeverityError,
+					Reason:      "Proprietary NVIDIA library header cannot be linked on AMD or non-CUDA systems.",
+					Remediation: "Use rocBLAS / MIOpen or export computation to ONNX DirectML capsule.",
+				})
+			}
+
+			// 4. Check for Dynamic Parallelism
+			if inDeviceFunc && reKernelLaunch.MatchString(codeNoLiterals) {
+				report.HasDynamicLaunch = true
+				report.Issues = append(report.Issues, CompatibilityIssue{
+					LineNumber:  lineNum,
+					Construct:   "<<<...>>>",
+					Severity:    SeverityWarning,
+					Reason:      "Dynamic parallelism (kernel launching kernel) has vendor-specific runtime overhead on ROCm.",
+					Remediation: "Launch child kernels from host or flatten execution into single multi-pass grid.",
+				})
+			}
+
+			// Avoid forward-declaration bleed into subsequent host code (e.g. main()).
+			if inDeviceFunc && !deviceBraceSeen && strings.Contains(codeNoLiterals, ";") {
+				inDeviceFunc = false
+				deviceBraceSeen = false
+				deviceBraceDepth = 0
+			} else if inDeviceFunc && deviceBraceSeen && deviceBraceDepth <= 0 {
+				inDeviceFunc = false
+				deviceBraceSeen = false
+				deviceBraceDepth = 0
+			}
 		}
 
-		// 1. Check for Warp-level intrinsics (Critical blocker on AMD 64-thread wavefronts)
-		if match := reWarpSync.FindString(line); match != "" {
-			report.HasWarpAssumptions = true
-			report.TargetAMDSupported = false
-			report.Issues = append(report.Issues, CompatibilityIssue{
-				LineNumber:  lineNum,
-				Construct:   match,
-				Severity:    SeverityError,
-				Reason:      "NVIDIA 32-thread warp synchronous intrinsic does not map directly to AMD 64-thread wavefront execution.",
-				Remediation: "Use vendor-neutral ONNX Runtime graph export or rewrite with cooperative_groups / __ballot64.",
-			})
-		}
-
-		if match := reWarpMod.FindString(line); match != "" {
-			report.HasWarpAssumptions = true
-			report.TargetAMDSupported = false
-			report.Issues = append(report.Issues, CompatibilityIssue{
-				LineNumber:  lineNum,
-				Construct:   match,
-				Severity:    SeverityError,
-				Reason:      "Hardcoded modulo 32 indexing assumes 32-thread warp size, causing out-of-bounds or race conditions on 64-thread wavefronts.",
-				Remediation: "Index using warpSize variable or export model to portable ONNX capsule.",
-			})
-		}
-
-		// 2. Check for Inline PTX assembly
-		if match := reInlinePTX.FindString(line); match != "" {
-			report.HasInlinePTX = true
-			report.TargetAMDSupported = false
-			report.Issues = append(report.Issues, CompatibilityIssue{
-				LineNumber:  lineNum,
-				Construct:   match,
-				Severity:    SeverityError,
-				Reason:      "NVIDIA Parallel Thread Execution (PTX) assembly cannot be compiled by AMD ROCm/HIP compiler.",
-				Remediation: "Replace inline PTX with portable C++ math intrinsics or export to ONNX.",
-			})
-		}
-
-		// 3. Check for Proprietary CUDA closed-source headers
-		if match := reProprietaryLib.FindString(line); match != "" {
-			report.HasProprietaryLibs = true
-			report.TargetAMDSupported = false
-			report.Issues = append(report.Issues, CompatibilityIssue{
-				LineNumber:  lineNum,
-				Construct:   match,
-				Severity:    SeverityError,
-				Reason:      "Proprietary NVIDIA library header cannot be linked on AMD or non-CUDA systems.",
-				Remediation: "Use rocBLAS / MIOpen or export computation to ONNX DirectML capsule.",
-			})
-		}
-
-		// 4. Check for Dynamic Parallelism
-		if inDeviceFunc && reKernelLaunch.MatchString(line) {
-			report.HasDynamicLaunch = true
-			report.Issues = append(report.Issues, CompatibilityIssue{
-				LineNumber:  lineNum,
-				Construct:   "<<<...>>>",
-				Severity:    SeverityWarning,
-				Reason:      "Dynamic parallelism (kernel launching kernel) has vendor-specific runtime overhead on ROCm.",
-				Remediation: "Launch child kernels from host or flatten execution into single multi-pass grid.",
-			})
-		}
-
-		if inDeviceFunc && deviceBraceSeen && deviceBraceDepth <= 0 {
-			inDeviceFunc = false
-			deviceBraceSeen = false
-			deviceBraceDepth = 0
+		if err == io.EOF {
+			break
 		}
 	}
 

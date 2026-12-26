@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestIsLinuxOnBattery_ScansMainsSupplies(t *testing.T) {
@@ -42,4 +43,84 @@ func TestIsLinuxOnBattery_ScansMainsSupplies(t *testing.T) {
 	if isLinuxOnBattery(base) {
 		t.Fatalf("expected false when at least one Mains supply is online (1)")
 	}
+}
+
+func TestLinuxBatteryPercent(t *testing.T) {
+	base := t.TempDir()
+	if got := linuxBatteryPercent(base); got != 100 {
+		t.Fatalf("expected default 100 with no battery, got %d", got)
+	}
+
+	batDir := filepath.Join(base, "BAT0")
+	if err := os.MkdirAll(batDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(batDir, "capacity"), []byte("67\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if got := linuxBatteryPercent(base); got != 67 {
+		t.Fatalf("expected 67, got %d", got)
+	}
+
+	// Clamp values above 100
+	if err := os.WriteFile(filepath.Join(batDir, "capacity"), []byte("120\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if got := linuxBatteryPercent(base); got != 100 {
+		t.Fatalf("expected clamped 100, got %d", got)
+	}
+}
+
+func TestApplyLinuxTick_ResumeGracePeriod(t *testing.T) {
+	pauses := 0
+	resumes := 0
+	w := NewWatchdog(Config{
+		ResumeGracePeriod: 10 * time.Second,
+	}, func(string) { pauses++ }, func() { resumes++ })
+
+	var acRestoredAt time.Time
+	t0 := time.Now()
+
+	// Switch to battery -> pause immediately
+	invokePause, _, invokeResume, _, _ := w.applyLinuxTick(t0, true, 50, false, 0, &acRestoredAt)
+	if !invokePause || invokeResume || w.state != StatePausedBattery {
+		t.Fatalf("expected pause on battery, got pause=%v resume=%v state=%q", invokePause, invokeResume, w.state)
+	}
+	if w.status.BatteryPercent != 50 {
+		t.Fatalf("expected BatteryPercent=50, got %d", w.status.BatteryPercent)
+	}
+
+	// AC restored at t0+1s -> start grace period, do not resume yet
+	invokePause, _, invokeResume, _, _ = w.applyLinuxTick(t0.Add(1*time.Second), false, 51, false, 0, &acRestoredAt)
+	if invokePause || invokeResume || w.state != StatePausedBattery {
+		t.Fatalf("expected to stay paused during grace period, got state=%q", w.state)
+	}
+
+	// At t0+9s (8s elapsed < 10s grace) -> still paused
+	_, _, invokeResume, _, _ = w.applyLinuxTick(t0.Add(9*time.Second), false, 52, false, 0, &acRestoredAt)
+	if invokeResume || w.state != StatePausedBattery {
+		t.Fatalf("expected to stay paused at 8s elapsed, got state=%q", w.state)
+	}
+
+	// Brief battery blip resets acRestoredAt
+	_, _, invokeResume, _, _ = w.applyLinuxTick(t0.Add(10*time.Second), true, 52, false, 0, &acRestoredAt)
+	if invokeResume || !acRestoredAt.IsZero() {
+		t.Fatalf("expected battery blip to reset acRestoredAt")
+	}
+
+	// AC restored again at t0+12s; resume only at t0+22s
+	_, _, invokeResume, _, _ = w.applyLinuxTick(t0.Add(12*time.Second), false, 53, false, 0, &acRestoredAt)
+	if invokeResume || w.state != StatePausedBattery {
+		t.Fatalf("expected grace period restart at t0+12s")
+	}
+	_, _, invokeResume, _, _ = w.applyLinuxTick(t0.Add(21*time.Second), false, 54, false, 0, &acRestoredAt)
+	if invokeResume || w.state != StatePausedBattery {
+		t.Fatalf("expected to stay paused at 9s elapsed after blip")
+	}
+	_, _, invokeResume, _, _ = w.applyLinuxTick(t0.Add(22*time.Second), false, 55, false, 0, &acRestoredAt)
+	if !invokeResume || w.state != StateRunning {
+		t.Fatalf("expected resume after grace period, got resume=%v state=%q", invokeResume, w.state)
+	}
+	_ = pauses
+	_ = resumes
 }

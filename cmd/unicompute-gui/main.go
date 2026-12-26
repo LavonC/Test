@@ -128,7 +128,17 @@ func main() {
 	if err != nil {
 		log.Fatalf("[FATAL] Failed to initialize UniCompute node: %v\n", err)
 	}
-	defer n.Close()
+	reapOnShutdown := false
+	defer func() {
+		n.Close()
+		if reapOnShutdown {
+			cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancelCleanup()
+			if reapErr := codeexec.ReapOrphanedContainers(cleanupCtx, *nodeID); reapErr != nil {
+				log.Printf("[WARN] Failed to reap orphaned codeexec containers on shutdown: %v\n", reapErr)
+			}
+		}
+	}()
 
 	// Initialize GPU Subsystem (Objective 3)
 	gpuCfg := gpu.ManagerConfig{
@@ -162,10 +172,17 @@ func main() {
 					}
 				}
 			}
+			reapCtx, cancelReap := context.WithTimeout(context.Background(), 10*time.Second)
+			if reapErr := codeexec.ReapOrphanedContainers(reapCtx, *nodeID); reapErr != nil {
+				log.Printf("[WARN] Failed to reap orphaned codeexec containers: %v\n", reapErr)
+			}
+			cancelReap()
+			reapOnShutdown = true
 			n.SetCodeExecutor(codeexec.NewDockerExecutor(codeexec.Config{
 				DefaultTimeout: 10 * time.Second,
 				MaxTimeout:     30 * time.Second,
 				MaxConcurrent:  2,
+				OwnerID:        *nodeID,
 			}), allowedPeers...)
 			log.Println("[CODEEXEC] Tier 2 Docker sandbox active on worker")
 		} else {

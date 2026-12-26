@@ -38,6 +38,7 @@ type Manager struct {
 	sandbox      sandbox.Sandbox
 	activeEngine *onnx.SessionEngine
 	activeJobID  string
+	probing      bool
 	started      bool
 	closed       bool
 
@@ -135,11 +136,41 @@ func (m *Manager) handleWatchdogResume() {
 	// Auto-resumed state acknowledged; scheduler or node can re-trigger pending work
 }
 
-// Profile returns discovered hardware specifications.
+// Profile returns discovered hardware specifications, refreshing via ProbeHardware
+// when the cached snapshot is older than 3 seconds and no probe is in flight.
 func (m *Manager) Profile() GPUProfile {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.profile
+	profile := m.profile
+	stale := !m.closed && !m.probing && time.Since(m.profile.Timestamp) > 3*time.Second
+	m.mu.RUnlock()
+
+	if !stale {
+		return profile
+	}
+
+	m.mu.Lock()
+	if m.closed || m.probing || time.Since(m.profile.Timestamp) <= 3*time.Second {
+		profile = m.profile
+		m.mu.Unlock()
+		return profile
+	}
+	m.probing = true
+	m.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	refreshed, err := ProbeHardware(ctx)
+	cancel()
+
+	m.mu.Lock()
+	m.probing = false
+	if err == nil && !m.closed {
+		m.profile = refreshed
+		profile = refreshed
+	} else {
+		profile = m.profile
+	}
+	m.mu.Unlock()
+	return profile
 }
 
 // WatchdogStatus returns the current power and user input status.
@@ -204,18 +235,55 @@ func (m *Manager) ExecuteTask(ctx context.Context, req GPUTaskRequest) GPUTaskRe
 		}
 	}
 
-	// 1. Pre-flight check: if request is native CUDA code and this machine is non-NVIDIA (AMD, Intel, CPU)
+	// Pre-execution watchdog gate: refuse to launch new work while paused.
+	if m.watchdog != nil {
+		if st := m.watchdog.Status(); st.State != watchdog.StateRunning && st.State != watchdog.StateStopped {
+			resp.Status = "preempted"
+			resp.ExitCode = 0
+			resp.PreemptedReason = st.LastPauseReason
+			resp.ExecutionMs = time.Since(start).Milliseconds()
+			return resp
+		}
+	}
+
+	// Enforce per-request timeout when specified.
+	if req.TimeoutSeconds > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(req.TimeoutSeconds)*time.Second)
+		defer cancel()
+	}
+
+	m.mu.RLock()
+	profile := m.profile
+	m.mu.RUnlock()
+
+	taskType := strings.ToLower(strings.TrimSpace(req.Manifest.TaskType))
+
+	// 1. Pre-flight check: native CUDA/HIP source code analysis and rejection.
 	if req.SourceCode != "" {
 		report := hipify.AnalyzeCUDASource(req.SourceCode)
-		if m.profile.Vendor != VendorNVIDIA && !report.TargetAMDSupported {
+		if profile.Vendor != VendorNVIDIA && !report.TargetAMDSupported {
 			resp.Status = "rejected"
 			resp.DiagnosticMessage = fmt.Sprintf(
 				"CUDA kernel incompatible with %s GPU (found %d issue(s): Warp/PTX assumptions). Export to portable ONNX capsule.",
-				m.profile.Vendor, len(report.Issues),
+				profile.Vendor, len(report.Issues),
 			)
 			resp.ExecutionMs = time.Since(start).Milliseconds()
 			return resp
 		}
+		hasONNXIntent := (taskType == "inference" && len(req.InputTensors) > 0) ||
+			((taskType == "training" || taskType == "train") && len(req.Manifest.ModelArtifacts) > 0)
+		if taskType == "cuda" || !hasONNXIntent {
+			resp.Status = "rejected"
+			resp.DiagnosticMessage = "native CUDA/HIP compilation/execution is not implemented in this prototype; use HIPIFY analysis or an ONNX capsule"
+			resp.ExecutionMs = time.Since(start).Milliseconds()
+			return resp
+		}
+	} else if taskType == "cuda" {
+		resp.Status = "rejected"
+		resp.DiagnosticMessage = "native CUDA/HIP compilation/execution is not implemented in this prototype; use HIPIFY analysis or an ONNX capsule"
+		resp.ExecutionMs = time.Since(start).Milliseconds()
+		return resp
 	}
 
 	// 2. Setup ONNX session
@@ -223,17 +291,20 @@ func (m *Manager) ExecuteTask(ctx context.Context, req GPUTaskRequest) GPUTaskRe
 	var initialCkpt onnx.Checkpoint
 
 	if resolvedBlob != "" {
-		// Load from blob or local checkpoint if present
 		loaded, err := onnx.LoadCheckpoint(resolvedBlob)
-		if err == nil {
-			initialCkpt = loaded
+		if err != nil {
+			resp.Status = "rejected"
+			resp.Error = fmt.Sprintf("failed to load checkpoint: %v", err)
+			resp.ExecutionMs = time.Since(start).Milliseconds()
+			return resp
 		}
+		initialCkpt = loaded
 	}
 
 	provider := "DirectML"
-	if m.profile.CUDASupported && (m.cfg.PreferredBackend == BackendCUDA || m.cfg.PreferredBackend == "") {
+	if profile.CUDASupported && (m.cfg.PreferredBackend == BackendCUDA || m.cfg.PreferredBackend == "") {
 		provider = "CUDA"
-	} else if !m.profile.DirectMLSupported && !m.profile.CUDASupported {
+	} else if !profile.DirectMLSupported && !profile.CUDASupported {
 		provider = "CPU"
 	}
 
@@ -255,7 +326,7 @@ func (m *Manager) ExecuteTask(ctx context.Context, req GPUTaskRequest) GPUTaskRe
 	}()
 
 	// 3. Dispatch based on task type
-	if req.Manifest.TaskType == "inference" {
+	if taskType == "inference" {
 		out, err := engine.ExecuteInference(ctx, req.InputTensors)
 		if err != nil {
 			resp.Error = err.Error()
@@ -289,6 +360,9 @@ func (m *Manager) ExecuteTask(ctx context.Context, req GPUTaskRequest) GPUTaskRe
 		resp.Status = "preempted"
 		resp.PreemptedReason = trainRes.PreemptReason
 		resp.ExitCode = 0
+		if err != nil && trainRes.CheckpointPath == "" {
+			resp.Error = err.Error()
+		}
 		return resp
 	}
 

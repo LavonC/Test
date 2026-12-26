@@ -9,12 +9,12 @@ import (
 )
 
 var (
-	modKernel32           = syscall.NewLazyDLL("kernel32.dll")
+	modKernel32              = syscall.NewLazyDLL("kernel32.dll")
 	procGetSystemPowerStatus = modKernel32.NewProc("GetSystemPowerStatus")
 	procGetTickCount64       = modKernel32.NewProc("GetTickCount64")
 
-	modUser32             = syscall.NewLazyDLL("user32.dll")
-	procGetLastInputInfo  = modUser32.NewProc("GetLastInputInfo")
+	modUser32            = syscall.NewLazyDLL("user32.dll")
+	procGetLastInputInfo = modUser32.NewProc("GetLastInputInfo")
 )
 
 type systemPowerStatus struct {
@@ -47,6 +47,63 @@ func (w *Watchdog) Start() {
 	go w.pollLoop()
 }
 
+// applyWindowsTick evaluates a single polling tick while holding w.mu.
+// Caller must check w.state != StateStopped before calling.
+func (w *Watchdog) applyWindowsTick(now time.Time, onBattery bool, batteryPct uint8, userIdle time.Duration, userActive bool, sustainedIdleDuration time.Duration) (invokePause bool, pauseReason string, invokeResume bool, onPauseFn func(string), onResumeFn func()) {
+	if userActive {
+		w.lastActive = now
+	}
+	w.status.InputTelemetryAvailable = true
+	w.status.OnBattery = onBattery
+	w.status.BatteryPercent = batteryPct
+	w.status.UserActive = userActive
+	w.status.UserIdleDuration = userIdle
+	w.status.SustainedIdlePeriod = sustainedIdleDuration
+
+	shouldPause := false
+	targetState := StateRunning
+
+	if onBattery && !w.cfg.IgnoreBattery {
+		shouldPause = true
+		targetState = StatePausedBattery
+		pauseReason = "Laptop switched to battery power"
+	} else if userActive && !w.cfg.IgnoreUserActivity {
+		shouldPause = true
+		targetState = StatePausedUserActive
+		pauseReason = "Student input detected (keyboard/mouse/gaming)"
+	}
+
+	if shouldPause {
+		if w.status.State != targetState {
+			prevWasRunning := w.status.State == StateRunning
+			w.state = targetState
+			w.status.State = targetState
+			w.status.LastPauseReason = pauseReason
+			w.status.LastPauseTime = now
+			if prevWasRunning && w.onPause != nil {
+				return true, pauseReason, false, w.onPause, nil
+			}
+		}
+		return false, "", false, nil, nil
+	}
+
+	canResume := (!onBattery || w.cfg.IgnoreBattery) &&
+		(!userActive || w.cfg.IgnoreUserActivity) &&
+		(w.cfg.IgnoreUserActivity || sustainedIdleDuration >= w.cfg.ResumeGracePeriod)
+
+	if w.status.State != StateRunning && canResume {
+		w.state = StateRunning
+		w.status.State = StateRunning
+		if w.onResume != nil {
+			return false, "", true, nil, w.onResume
+		}
+		return false, "", false, nil, nil
+	}
+
+	w.status.State = w.state
+	return false, "", false, nil, nil
+}
+
 func (w *Watchdog) pollLoop() {
 	defer close(w.doneChan)
 	ticker := time.NewTicker(w.cfg.PollInterval)
@@ -65,12 +122,9 @@ func (w *Watchdog) pollLoop() {
 
 			now := time.Now()
 			if userActive {
-				w.lastActive = now
 				sustainedIdleStart = time.Time{}
-			} else {
-				if sustainedIdleStart.IsZero() {
-					sustainedIdleStart = now
-				}
+			} else if sustainedIdleStart.IsZero() {
+				sustainedIdleStart = now
 			}
 
 			sustainedIdleDuration := time.Duration(0)
@@ -79,55 +133,20 @@ func (w *Watchdog) pollLoop() {
 			}
 
 			w.mu.Lock()
-			w.status.InputTelemetryAvailable = true
-			w.status.OnBattery = onBattery
-			w.status.BatteryPercent = batteryPct
-			w.status.UserActive = userActive
-			w.status.UserIdleDuration = userIdle
-			w.status.SustainedIdlePeriod = sustainedIdleDuration
-
-			// Determine state transition
-			shouldPause := false
-			pauseReason := ""
-
-			if onBattery && !w.cfg.IgnoreBattery {
-				shouldPause = true
-				pauseReason = "Laptop switched to battery power"
-				w.state = StatePausedBattery
-			} else if userActive && !w.cfg.IgnoreUserActivity {
-				shouldPause = true
-				pauseReason = "Student input detected (keyboard/mouse/gaming)"
-				w.state = StatePausedUserActive
+			if w.state == StateStopped {
+				w.mu.Unlock()
+				return
 			}
-
-			if shouldPause {
-				if w.status.State == StateRunning {
-					w.status.State = w.state
-					w.status.LastPauseReason = pauseReason
-					w.status.LastPauseTime = now
-					w.mu.Unlock()
-
-					if w.onPause != nil {
-						w.onPause(pauseReason)
-					}
-					continue
-				}
-			} else {
-				// Eligible for auto-resume if on AC power and sustained idle >= ResumeGracePeriod
-				if w.status.State != StateRunning && !onBattery && sustainedIdleDuration >= w.cfg.ResumeGracePeriod {
-					w.status.State = StateRunning
-					w.state = StateRunning
-					w.mu.Unlock()
-
-					if w.onResume != nil {
-						w.onResume()
-					}
-					continue
-				}
-			}
-
-			w.status.State = w.state
+			invokePause, pauseReason, invokeResume, pauseFn, resumeFn := w.applyWindowsTick(
+				now, onBattery, batteryPct, userIdle, userActive, sustainedIdleDuration,
+			)
 			w.mu.Unlock()
+
+			if invokePause {
+				pauseFn(pauseReason)
+			} else if invokeResume {
+				resumeFn()
+			}
 		}
 	}
 }

@@ -23,9 +23,14 @@ type TranslationResult struct {
 	Error            string              `json:"error,omitempty"`
 }
 
+type compiledReplacement struct {
+	re   *regexp.Regexp
+	repl string
+}
+
 var reConvertedCount = regexp.MustCompile(`CONVERTED refs count:\s*(\d+)`)
 
-// Simple map of standard CUDA API symbols to HIP equivalents (used as fallback if hipify-clang.exe is unavailable).
+// Simple map of standard CUDA API symbols to HIP equivalents (used as fallback if hipify-clang is unavailable).
 var apiReplacements = [][2]string{
 	{"#include <cuda_runtime.h>", "#include <hip/hip_runtime.h>"},
 	{"#include <cuda.h>", "#include <hip/hip_runtime.h>"},
@@ -52,6 +57,21 @@ var apiReplacements = [][2]string{
 	{"cudaEventSynchronize", "hipEventSynchronize"},
 	{"cudaEventElapsedTime", "hipEventElapsedTime"},
 }
+
+var compiledReplacements = func() []compiledReplacement {
+	out := make([]compiledReplacement, 0, len(apiReplacements))
+	for _, rep := range apiReplacements {
+		pattern := regexp.QuoteMeta(rep[0])
+		if !strings.HasPrefix(rep[0], "#include") {
+			pattern = `\b` + pattern + `\b`
+		}
+		out = append(out, compiledReplacement{
+			re:   regexp.MustCompile(pattern),
+			repl: rep[1],
+		})
+	}
+	return out
+}()
 
 // FindHipifyClang locates the hipify-clang executable on the local machine.
 func FindHipifyClang() string {
@@ -89,7 +109,7 @@ func FindHipifyClang() string {
 	return ""
 }
 
-// translateWithHipifyClang runs the local hipify-clang.exe binary on cudaSource.
+// translateWithHipifyClang runs the local hipify-clang binary on cudaSource.
 func translateWithHipifyClang(hipifyExe, cudaSource string) (string, int, error) {
 	tmpDir, err := os.MkdirTemp("", "unicompute-hipify-*")
 	if err != nil {
@@ -109,12 +129,12 @@ func translateWithHipifyClang(hipifyExe, cudaSource string) (string, int, error)
 
 	cmd := exec.CommandContext(ctx, hipifyExe, inPath, "-o", outPath, "--print-stats")
 	outBytes, runErr := cmd.CombinedOutput()
+	if runErr != nil {
+		return "", 0, fmt.Errorf("hipify-clang failed: %w (%s)", runErr, strings.TrimSpace(string(outBytes)))
+	}
 
 	hipBytes, readErr := os.ReadFile(outPath)
 	if readErr != nil {
-		if runErr != nil {
-			return "", 0, fmt.Errorf("hipify-clang failed: %w (%s)", runErr, strings.TrimSpace(string(outBytes)))
-		}
 		return "", 0, fmt.Errorf("read hipified output: %w", readErr)
 	}
 
@@ -128,20 +148,120 @@ func translateWithHipifyClang(hipifyExe, cudaSource string) (string, int, error)
 	return string(hipBytes), replacements, nil
 }
 
-func translateBuiltin(cudaSource string) (string, int) {
-	translated := cudaSource
-	totalReplacements := 0
+func applyReplacementsToCode(code string) (string, int) {
+	out := code
+	count := 0
+	for _, rep := range compiledReplacements {
+		matches := rep.re.FindAllStringIndex(out, -1)
+		if len(matches) > 0 {
+			count += len(matches)
+			out = rep.re.ReplaceAllString(out, rep.repl)
+		}
+	}
+	return out, count
+}
 
-	for _, rep := range apiReplacements {
-		count := strings.Count(translated, rep[0])
-		if count > 0 {
-			translated = strings.ReplaceAll(translated, rep[0], rep[1])
-			totalReplacements += count
+func translateBuiltin(cudaSource string) (string, int) {
+	var out strings.Builder
+	out.Grow(len(cudaSource) + 64)
+
+	totalReplacements := 0
+	hasHIPHeader := false
+
+	const (
+		stateCode = iota
+		stateLineComment
+		stateBlockComment
+		stateString
+		stateChar
+	)
+
+	state := stateCode
+	escaped := false
+	segStart := 0
+
+	flushCode := func(end int) {
+		if end <= segStart {
+			return
+		}
+		replaced, n := applyReplacementsToCode(cudaSource[segStart:end])
+		if strings.Contains(replaced, "<hip/hip_runtime.h>") {
+			hasHIPHeader = true
+		}
+		totalReplacements += n
+		out.WriteString(replaced)
+	}
+
+	for i := 0; i < len(cudaSource); i++ {
+		ch := cudaSource[i]
+		switch state {
+		case stateCode:
+			if i+1 < len(cudaSource) && ch == '/' && cudaSource[i+1] == '/' {
+				flushCode(i)
+				segStart = i
+				state = stateLineComment
+				i++
+			} else if i+1 < len(cudaSource) && ch == '/' && cudaSource[i+1] == '*' {
+				flushCode(i)
+				segStart = i
+				state = stateBlockComment
+				i++
+			} else if ch == '"' {
+				flushCode(i)
+				segStart = i
+				state = stateString
+				escaped = false
+			} else if ch == '\'' {
+				flushCode(i)
+				segStart = i
+				state = stateChar
+				escaped = false
+			}
+		case stateLineComment:
+			if ch == '\n' {
+				out.WriteString(cudaSource[segStart : i+1])
+				segStart = i + 1
+				state = stateCode
+			}
+		case stateBlockComment:
+			if i+1 < len(cudaSource) && ch == '*' && cudaSource[i+1] == '/' {
+				out.WriteString(cudaSource[segStart : i+2])
+				i++
+				segStart = i + 1
+				state = stateCode
+			}
+		case stateString:
+			if escaped {
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				out.WriteString(cudaSource[segStart : i+1])
+				segStart = i + 1
+				state = stateCode
+			}
+		case stateChar:
+			if escaped {
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else if ch == '\'' {
+				out.WriteString(cudaSource[segStart : i+1])
+				segStart = i + 1
+				state = stateCode
+			}
 		}
 	}
 
-	// Prepend HIP runtime header if not already present
-	if !strings.Contains(translated, "<hip/hip_runtime.h>") {
+	if state == stateCode {
+		flushCode(len(cudaSource))
+	} else {
+		out.WriteString(cudaSource[segStart:])
+	}
+
+	translated := out.String()
+	// Prepend HIP runtime header if not already present in code.
+	if !hasHIPHeader {
 		translated = "#include <hip/hip_runtime.h>\n" + translated
 		totalReplacements++
 	}
@@ -150,7 +270,7 @@ func translateBuiltin(cudaSource string) (string, int) {
 }
 
 // TranslateCUDAToHIP performs automated source-to-source conversion of valid, portable CUDA C++ kernels into HIP C++.
-// It uses the local hipify-clang.exe when available and falls back to built-in mapping otherwise.
+// It uses the local hipify-clang when available and falls back to built-in mapping otherwise.
 func TranslateCUDAToHIP(cudaSource string) TranslationResult {
 	report := AnalyzeCUDASource(cudaSource)
 

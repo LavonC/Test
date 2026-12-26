@@ -55,19 +55,6 @@ type GPUProfile struct {
 	Timestamp          time.Time          `json:"timestamp"`
 }
 
-// WatchdogStatus reports real-time power, battery, and student activity state.
-type WatchdogStatus struct {
-	State                   string        `json:"state"` // "running", "paused_battery", "paused_user_active", "stopped"
-	OnBattery               bool          `json:"on_battery"`
-	BatteryPercent          uint8         `json:"battery_percent"`
-	UserActive              bool          `json:"user_active"`
-	UserIdleDuration        time.Duration `json:"user_idle_duration"`
-	SustainedIdlePeriod     time.Duration `json:"sustained_idle_period"`
-	LastPauseReason         string        `json:"last_pause_reason,omitempty"`
-	LastPauseTime           time.Time     `json:"last_pause_time,omitzero"`
-	InputTelemetryAvailable bool          `json:"input_telemetry_available"`
-}
-
 // TaskCapsuleManifest describes a signed GPU workload archive.
 type TaskCapsuleManifest struct {
 	CapsuleID       string           `json:"capsule_id"`

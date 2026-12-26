@@ -50,15 +50,34 @@ func SaveCheckpoint(ckpt Checkpoint, filePath string) (string, error) {
 		return "", fmt.Errorf("create checkpoint directory: %w", err)
 	}
 
-	tmpFile := filePath + ".tmp"
-	if err := os.WriteFile(tmpFile, data, 0644); err != nil {
+	tmp, err := os.CreateTemp(dir, "ckpt-*.tmp")
+	if err != nil {
+		return "", fmt.Errorf("create temp checkpoint: %w", err)
+	}
+	tmpFile := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpFile)
+		}
+	}()
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
 		return "", fmt.Errorf("write temp checkpoint: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return "", fmt.Errorf("sync temp checkpoint: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return "", fmt.Errorf("close temp checkpoint: %w", err)
 	}
 
 	if err := os.Rename(tmpFile, filePath); err != nil {
-		_ = os.Remove(tmpFile)
 		return "", fmt.Errorf("commit checkpoint: %w", err)
 	}
+	cleanup = false
 
 	return hashHex, nil
 }
@@ -103,11 +122,14 @@ func DeserializeCheckpoint(data []byte) (Checkpoint, error) {
 	return ckpt, nil
 }
 
-// CheckpointReader converts a checkpoint into an io.Reader and returns its SHA-256 ID.
+// CheckpointReader converts a checkpoint into an io.Reader and returns the SHA-256 hex ID
+// of the exact serialized bytes returned by the reader (compatible with blobstore.Put).
 func CheckpointReader(ckpt Checkpoint) (io.Reader, string, error) {
-	data, hashHex, err := SerializeCheckpoint(ckpt)
+	data, _, err := SerializeCheckpoint(ckpt)
 	if err != nil {
 		return nil, "", err
 	}
-	return bytes.NewReader(data), hashHex, nil
+	sum := sha256.Sum256(data)
+	blobCID := hex.EncodeToString(sum[:])
+	return bytes.NewReader(data), blobCID, nil
 }

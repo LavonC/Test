@@ -276,7 +276,7 @@ func run() error {
 		if reapOnShutdown {
 			cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancelCleanup()
-			if reapErr := codeexec.ReapOrphanedContainers(cleanupCtx); reapErr != nil {
+			if reapErr := codeexec.ReapOrphanedContainers(cleanupCtx, *nodeID); reapErr != nil {
 				log.Printf("[WARN] Failed to reap orphaned codeexec containers on shutdown: %v", reapErr)
 			}
 		}
@@ -301,7 +301,7 @@ func run() error {
 			return fmt.Errorf("code execution requested but Docker is unavailable: %w", dockerErr)
 		}
 		reapCtx, cancelReap := context.WithTimeout(context.Background(), 10*time.Second)
-		if reapErr := codeexec.ReapOrphanedContainers(reapCtx); reapErr != nil {
+		if reapErr := codeexec.ReapOrphanedContainers(reapCtx, *nodeID); reapErr != nil {
 			log.Printf("[WARN] Failed to reap orphaned codeexec containers: %v", reapErr)
 		}
 		cancelReap()
@@ -310,6 +310,7 @@ func run() error {
 			DefaultTimeout: time.Duration(*codeTimeout) * time.Second,
 			MaxTimeout:     time.Duration(codeexec.MaxTimeoutSeconds) * time.Second,
 			MaxConcurrent:  2,
+			OwnerID:        *nodeID,
 		}), allowedPeers...)
 		log.Printf("[CODEEXEC] Docker sandbox enabled; allowed submitting peers: %s", strings.Join(allowedPeers, ", "))
 	}

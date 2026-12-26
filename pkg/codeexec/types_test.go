@@ -58,6 +58,13 @@ func TestDockerSandboxSecurityAndCppConfig(t *testing.T) {
 	if exec.cfg.MemoryLimit != "" {
 		t.Fatalf("expected unset MemoryLimit override to remain empty, got %q", exec.cfg.MemoryLimit)
 	}
+	if exec.OwnerID() == "" {
+		t.Fatalf("expected unset OwnerID to default to a random non-empty ID")
+	}
+	exec2 := NewDockerExecutor(Config{})
+	if exec.OwnerID() == exec2.OwnerID() {
+		t.Fatalf("expected distinct random OwnerIDs for separate executors, both got %q", exec.OwnerID())
+	}
 
 	srcName, image, cmd := languageRuntime("cpp")
 	if srcName != "main.cpp" || image != "gcc:14" {
@@ -73,6 +80,7 @@ func TestDockerSandboxSecurityAndCppConfig(t *testing.T) {
 	required := []string{
 		"--pull=never",
 		"--label unicompute.managed=true",
+		"--label unicompute.owner=" + exec.OwnerID(),
 		"--network none",
 		"--memory 512m",
 		"--memory-swap 512m",
@@ -117,6 +125,7 @@ func TestDockerSandboxSecurityAndCppConfig(t *testing.T) {
 
 	overrideExec := NewDockerExecutor(Config{
 		MemoryLimit: "128m",
+		OwnerID:     "node-alpha",
 		Images: map[string]string{
 			"CPP": "gcc@sha256:deadbeef",
 		},
@@ -124,6 +133,9 @@ func TestDockerSandboxSecurityAndCppConfig(t *testing.T) {
 	overrideArgs := strings.Join(overrideExec.buildDockerArgsForLang("cpp", "test-ovr", "/tmp/work", image, cmd), " ")
 	if !strings.Contains(overrideArgs, "--memory 128m") || !strings.Contains(overrideArgs, "--memory-swap 128m") {
 		t.Errorf("expected explicit MemoryLimit override 128m, got %q", overrideArgs)
+	}
+	if !strings.Contains(overrideArgs, "--label unicompute.owner=node-alpha") {
+		t.Errorf("expected explicit owner label unicompute.owner=node-alpha, got %q", overrideArgs)
 	}
 	if gotImg := overrideExec.imageForLang("cpp", image); gotImg != "gcc@sha256:deadbeef" {
 		t.Errorf("expected pinned image override, got %q", gotImg)
@@ -279,22 +291,32 @@ func TestFakeDocker_ReapAndRetryAndInfraError(t *testing.T) {
 	t.Run("reap removes labeled containers", func(t *testing.T) {
 		resetLog()
 		t.Setenv("FAKE_DOCKER_MODE", "ps-two")
-		if err := ReapOrphanedContainers(context.Background()); err != nil {
+		if err := ReapOrphanedContainers(context.Background(), "node-1"); err != nil {
 			t.Fatalf("ReapOrphanedContainers failed: %v", err)
 		}
 		got := readLog()
-		if !strings.Contains(got, "ps -aq --filter label=unicompute.managed=true") {
-			t.Fatalf("expected labeled ps call, got:\n%s", got)
+		if !strings.Contains(got, "ps -aq --filter label=unicompute.managed=true --filter label=unicompute.owner=node-1") {
+			t.Fatalf("expected owner-scoped labeled ps call, got:\n%s", got)
 		}
 		if !strings.Contains(got, "rm -f cid-1 cid-2") {
 			t.Fatalf("expected rm -f cid-1 cid-2 call, got:\n%s", got)
 		}
 	})
 
+	t.Run("reap rejects empty ownerID", func(t *testing.T) {
+		resetLog()
+		if err := ReapOrphanedContainers(context.Background(), "   "); err == nil {
+			t.Fatalf("expected error when ownerID is empty")
+		}
+		if readLog() != "" {
+			t.Fatalf("expected docker not to be called when ownerID is empty, got:\n%s", readLog())
+		}
+	})
+
 	t.Run("reap empty skips rm", func(t *testing.T) {
 		resetLog()
 		t.Setenv("FAKE_DOCKER_MODE", "ps-empty")
-		if err := ReapOrphanedContainers(context.Background()); err != nil {
+		if err := ReapOrphanedContainers(context.Background(), "node-1"); err != nil {
 			t.Fatalf("ReapOrphanedContainers empty failed: %v", err)
 		}
 		if strings.Contains(readLog(), "rm -f") {
@@ -305,7 +327,7 @@ func TestFakeDocker_ReapAndRetryAndInfraError(t *testing.T) {
 	t.Run("reap propagates ps error", func(t *testing.T) {
 		resetLog()
 		t.Setenv("FAKE_DOCKER_MODE", "ps-error")
-		err := ReapOrphanedContainers(context.Background())
+		err := ReapOrphanedContainers(context.Background(), "node-1")
 		if err == nil || !strings.Contains(err.Error(), "Cannot connect to the Docker daemon") {
 			t.Fatalf("expected ps daemon error, got: %v", err)
 		}
