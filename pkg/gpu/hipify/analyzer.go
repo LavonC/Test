@@ -1,3 +1,4 @@
+// Package hipify analyzes CUDA C++ source code for AMD/HIP portability and performs safe translations.
 package hipify
 
 import (
@@ -19,8 +20,8 @@ const (
 type SuggestedAction string
 
 const (
-	ActionExecuteNVIDIA         SuggestedAction = "EXECUTE_NVIDIA_ONLY"
-	ActionTranslateHIP          SuggestedAction = "TRANSLATE_TO_HIP"
+	ActionExecuteNVIDIA          SuggestedAction = "EXECUTE_NVIDIA_ONLY"
+	ActionTranslateHIP           SuggestedAction = "TRANSLATE_TO_HIP"
 	ActionRejectRecommendingONNX SuggestedAction = "REJECT_RECOMMEND_ONNX"
 )
 
@@ -35,15 +36,15 @@ type CompatibilityIssue struct {
 
 // CompatibilityReport summarizes the portability analysis of a CUDA C++ source file.
 type CompatibilityReport struct {
-	IsPortable          bool                 `json:"is_portable"`
-	TargetAMDSupported  bool                 `json:"target_amd_supported"`
-	SuggestedAction     SuggestedAction      `json:"suggested_action"`
-	TotalLines          int                  `json:"total_lines"`
-	Issues              []CompatibilityIssue `json:"issues"`
-	HasWarpAssumptions  bool                 `json:"has_warp_assumptions"`
-	HasInlinePTX        bool                 `json:"has_inline_ptx"`
-	HasProprietaryLibs  bool                 `json:"has_proprietary_libs"`
-	HasDynamicLaunch    bool                 `json:"has_dynamic_launch"`
+	IsPortable         bool                 `json:"is_portable"`
+	TargetAMDSupported bool                 `json:"target_amd_supported"`
+	SuggestedAction    SuggestedAction      `json:"suggested_action"`
+	TotalLines         int                  `json:"total_lines"`
+	Issues             []CompatibilityIssue `json:"issues"`
+	HasWarpAssumptions bool                 `json:"has_warp_assumptions"`
+	HasInlinePTX       bool                 `json:"has_inline_ptx"`
+	HasProprietaryLibs bool                 `json:"has_proprietary_libs"`
+	HasDynamicLaunch   bool                 `json:"has_dynamic_launch"`
 }
 
 var (

@@ -1,9 +1,11 @@
+// Package nat provides dual-stack STUN probing and NAT classification.
 package nat
 
 import (
 	"context"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -175,7 +177,6 @@ func IsTransientSocketError(err error) bool {
 
 // Classifier coordinates dual-stack STUN probing and NAT characterization.
 type Classifier struct {
-	mu           sync.Mutex
 	stunServers4 []string
 	stunServers6 []string
 }
@@ -195,7 +196,7 @@ func NewClassifier(stunServers4 []string, stunServers6 []string) *Classifier {
 	}
 	var cleanV4, cleanV6 []string
 	for _, s := range stunServers4 {
-		for _, part := range strings.Split(s, ",") {
+		for part := range strings.SplitSeq(s, ",") {
 			c := cleanSTUNAddr(part)
 			if c != "" {
 				cleanV4 = append(cleanV4, c)
@@ -203,7 +204,7 @@ func NewClassifier(stunServers4 []string, stunServers6 []string) *Classifier {
 		}
 	}
 	for _, s := range stunServers6 {
-		for _, part := range strings.Split(s, ",") {
+		for part := range strings.SplitSeq(s, ",") {
 			c := cleanSTUNAddr(part)
 			if c != "" {
 				cleanV6 = append(cleanV6, c)
@@ -366,9 +367,7 @@ func (c *Classifier) Classify(ctx context.Context) (*NATReport, error) {
 	)
 
 	if len(c.stunServers4) > 0 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			connV4, err := net.ListenPacket("udp4", ":0")
 			if err != nil {
 				return
@@ -399,13 +398,11 @@ func (c *Classifier) Classify(ctx context.Context) (*NATReport, error) {
 					v4Res.mapped2 = mapped2
 				}
 			}
-		}()
+		})
 	}
 
 	if len(c.stunServers6) > 0 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			connV6, err := net.ListenPacket("udp6", ":0")
 			if err != nil {
 				return
@@ -418,7 +415,7 @@ func (c *Classifier) Classify(ctx context.Context) (*NATReport, error) {
 				v6Res.publicIPv6 = mapped6.IP.String()
 				v6Res.supported = true
 			}
-		}()
+		})
 	}
 
 	wg.Wait()
@@ -461,11 +458,8 @@ func (c *Classifier) Classify(ctx context.Context) (*NATReport, error) {
 			}
 		}
 	} else if ipv6STUNSucceeded {
-		for _, localIP6 := range report.LocalIPv6s {
-			if localIP6 == report.PublicIPv6 {
-				isDirect = true
-				break
-			}
+		if slices.Contains(report.LocalIPv6s, report.PublicIPv6) {
+			isDirect = true
 		}
 	}
 

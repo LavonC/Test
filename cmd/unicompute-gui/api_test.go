@@ -932,10 +932,8 @@ func TestAPI_LocalShellExecUsesSharedConcurrencyLimit(t *testing.T) {
 	busyCount := 0
 	var busyMu sync.Mutex
 
-	for i := 0; i < 4; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 4 {
+		wg.Go(func() {
 			payload, _ := json.Marshal(map[string]string{
 				"peer_id": "local",
 				"command": cmdStr,
@@ -950,7 +948,7 @@ func TestAPI_LocalShellExecUsesSharedConcurrencyLimit(t *testing.T) {
 				busyCount++
 				busyMu.Unlock()
 			}
-		}()
+		})
 	}
 	wg.Wait()
 
@@ -1617,6 +1615,3 @@ func TestHandleSamples_ExecutableRelativeFallback(t *testing.T) {
 		t.Fatalf("expected CWD samples %q to win, got %q", cwdSamples, got)
 	}
 }
-
-
-

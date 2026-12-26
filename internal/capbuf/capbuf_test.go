@@ -43,17 +43,15 @@ func TestBuffer_ZeroAndNegativeLimit(t *testing.T) {
 func TestBuffer_ConcurrentWrites(t *testing.T) {
 	b := New(64)
 	var wg sync.WaitGroup
-	for i := 0; i < 16; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < 20; j++ {
+	for range 16 {
+		wg.Go(func() {
+			for range 20 {
 				_, _ = b.Write([]byte("0123456789"))
 				_ = b.Len()
 				_ = b.Truncated()
 				_ = b.String()
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	if b.Len() != 64 || !b.Truncated() {

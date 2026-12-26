@@ -165,8 +165,7 @@ func (e *DockerExecutor) Execute(parent context.Context, req Request) Response {
 		} else if errors.Is(jobCtx.Err(), context.Canceled) {
 			resp.Error = "execution canceled"
 		} else {
-			var exitErr *exec.ExitError
-			if errors.As(runErr, &exitErr) {
+			if exitErr, ok := errors.AsType[*exec.ExitError](runErr); ok {
 				resp.ExitCode = exitErr.ExitCode()
 			} else {
 				resp.Error = fmt.Sprintf("could not run Docker job (is Docker installed and running, and is the image available?): %v", runErr)
@@ -240,12 +239,12 @@ func CheckDocker(ctx context.Context) error {
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		if len(bytes.TrimSpace(out)) > 0 {
-			return fmt.Errorf("Docker is not ready: %s", strings.TrimSpace(string(out)))
+			return fmt.Errorf("docker is not ready: %s", strings.TrimSpace(string(out)))
 		}
-		return fmt.Errorf("Docker is not ready: %w", err)
+		return fmt.Errorf("docker is not ready: %w", err)
 	}
 	if len(bytes.TrimSpace(out)) == 0 {
-		return fmt.Errorf("Docker returned an empty server version")
+		return fmt.Errorf("docker returned an empty server version")
 	}
 	return nil
 }

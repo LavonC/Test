@@ -48,15 +48,16 @@ var _ Substrate = (*StubNode)(nil)
 // StubNode provides an in-memory stub implementation of Objective 1 for Month 1
 // integration by owners of Objectives 2 (Repair), 3 (Chunking), 4 (Encryption), and 5 (Scheduler).
 type StubNode struct {
-	mu         sync.RWMutex
-	NodeID     string
-	Storage    map[string][]byte
-	QuotaBytes int64
-	UsedBytes  int64
-	Peers      map[string]*StubNode
-	StreamMsgs map[string][][]byte
-	NATInfo    *nat.NATReport
-	Metrics    map[string]instrumentation.PathMetrics
+	mu          sync.RWMutex
+	NodeID      string
+	Storage     map[string][]byte
+	QuotaBytes  int64
+	UsedBytes   int64
+	Peers       map[string]*StubNode
+	StreamMsgs  map[string][][]byte
+	NATInfo     *nat.NATReport
+	Metrics     map[string]instrumentation.PathMetrics
+	ExecHandler func(context.Context, remoteshell.ShellRequest) remoteshell.ShellResponse
 }
 
 // NewStubNode creates an in-memory mock node for rapid testing.
@@ -119,13 +120,14 @@ func (s *StubNode) PutBlob(id string, r io.Reader) (int64, error) {
 		return int64(len(existing)), nil
 	}
 
-	data, err := io.ReadAll(r)
+	remaining := max(s.QuotaBytes-s.UsedBytes, 0)
+	data, err := io.ReadAll(io.LimitReader(r, remaining+1))
 	if err != nil {
 		return 0, err
 	}
 
 	size := int64(len(data))
-	if s.UsedBytes+size > s.QuotaBytes {
+	if size > remaining {
 		return 0, blobstore.ErrQuotaExceeded
 	}
 
@@ -328,6 +330,8 @@ func (s *StubNode) GetPathMetrics(peerID string) (instrumentation.PathMetrics, b
 }
 
 func (s *StubNode) FleetStats() instrumentation.FleetNATStats {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return instrumentation.FleetNATStats{
 		TotalNodes:          len(s.Peers) + 1,
 		DirectConnections:   len(s.Peers),
@@ -352,17 +356,19 @@ func (s *StubNode) GetConnectedPeers() []string {
 func (s *StubNode) GetFleetNodes(ctx context.Context) ([]string, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	nodes := make([]string, 0, len(s.Peers)+1)
-	nodes = append(nodes, s.NodeID)
+	nodes := make([]string, 0, len(s.Peers))
 	for p := range s.Peers {
-		nodes = append(nodes, p)
+		if p != s.NodeID {
+			nodes = append(nodes, p)
+		}
 	}
 	return nodes, nil
 }
 
 func (s *StubNode) ExecuteRemoteCommand(ctx context.Context, peerID string, req remoteshell.ShellRequest) (remoteshell.ShellResponse, error) {
 	s.mu.RLock()
-	target, ok := s.Peers[peerID]
+	_, ok := s.Peers[peerID]
+	handler := s.ExecHandler
 	s.mu.RUnlock()
 
 	if !ok {
@@ -373,10 +379,14 @@ func (s *StubNode) ExecuteRemoteCommand(ctx context.Context, peerID string, req 
 		}, fmt.Errorf("peer %s not connected", peerID)
 	}
 
-	_ = target
-	exec := remoteshell.NewSystemExecutor()
-	resp := exec.Execute(ctx, req)
-	return resp, nil
+	if handler != nil {
+		return handler(ctx, req), nil
+	}
+	return remoteshell.ShellResponse{
+		ExecID:   req.ExecID,
+		ExitCode: 0,
+		Stdout:   "mock:" + req.Command,
+	}, nil
 }
 
 func (s *StubNode) ExecuteRemoteCommandAll(ctx context.Context, req remoteshell.ShellRequest) map[string]remoteshell.ShellResponse {

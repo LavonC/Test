@@ -10,6 +10,17 @@ import (
 	"github.com/unicompute/obj1/pkg/gpu/watchdog"
 )
 
+// SetOnGPUPreempt registers an optional callback invoked when the GPU watchdog preempts a job.
+func (n *Node) SetOnGPUPreempt(fn func(jobID, reason string)) {
+	n.mu.Lock()
+	n.onGPUPreempt = fn
+	mgr := n.gpuManager
+	n.mu.Unlock()
+	if mgr != nil {
+		mgr.SetOnPreemptAlert(fn)
+	}
+}
+
 // EnableGPU initializes and activates the Objective 3 GPU acceleration and governance subsystem.
 func (n *Node) EnableGPU(cfg gpu.ManagerConfig) error {
 	n.mu.Lock()
@@ -28,10 +39,10 @@ func (n *Node) EnableGPU(cfg gpu.ManagerConfig) error {
 		return fmt.Errorf("failed to initialize GPU manager: %w", err)
 	}
 
-	mgr.SetOnPreemptAlert(func(jobID, reason string) {
-		// Log preemption and notify peers
-		fmt.Printf("\n[GPU-PREEMPT] Job %s preempted by watchdog: %s\n> ", jobID, reason)
-	})
+	if n.onGPUPreempt != nil {
+		cb := n.onGPUPreempt
+		mgr.SetOnPreemptAlert(cb)
+	}
 
 	mgr.Start()
 	n.gpuManager = mgr

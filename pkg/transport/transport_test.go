@@ -150,13 +150,11 @@ func TestTransport_WebRTCConnectionAndChunkTransfer(t *testing.T) {
 	var receivedData []byte
 	var recvErr error
 
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		recvCtx, recvCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer recvCancel()
 		receivedData, recvErr = connB.ReceiveChunk(recvCtx, chunkID, int64(len(chunkData)))
-	}()
+	})
 
 	time.Sleep(50 * time.Millisecond)
 
@@ -269,9 +267,9 @@ func TestBuildICEServers_AndPeerConnectionCreation(t *testing.T) {
 			wantTURN: []string{"turns:relay.unicompute.org:5349"},
 		},
 		{
-			name: "Whitespace after stun prefix",
+			name:        "Whitespace after stun prefix",
 			stunServers: []string{"stun:   stun.l.google.com:19302"},
-			wantSTUN: []string{"stun:stun.l.google.com:19302"},
+			wantSTUN:    []string{"stun:stun.l.google.com:19302"},
 		},
 		{
 			name: "Comma-separated TURN URLs",
@@ -281,34 +279,34 @@ func TestBuildICEServers_AndPeerConnectionCreation(t *testing.T) {
 			wantTURN: []string{"turn:relay1.unicompute.org:3478", "turn:relay2.unicompute.org:3478"},
 		},
 		{
-			name: "Empty and malformed STUN strings",
+			name:        "Empty and malformed STUN strings",
 			stunServers: []string{"", "   ", "stun:", "stun://", " ,  "},
-			wantSTUN: nil,
+			wantSTUN:    nil,
 		},
 		{
-			name: "IPv6 STUN with brackets and port",
+			name:        "IPv6 STUN with brackets and port",
 			stunServers: []string{"[::1]:19302"},
-			wantSTUN: []string{"stun:[::1]:19302"},
+			wantSTUN:    []string{"stun:[::1]:19302"},
 		},
 		{
-			name: "IPv6 STUN with brackets without port",
+			name:        "IPv6 STUN with brackets without port",
 			stunServers: []string{"[::1]"},
-			wantSTUN: []string{"stun:[::1]"},
+			wantSTUN:    []string{"stun:[::1]"},
 		},
 		{
-			name: "STUN without port",
+			name:        "STUN without port",
 			stunServers: []string{"stun.l.google.com"},
-			wantSTUN: []string{"stun:stun.l.google.com"},
+			wantSTUN:    []string{"stun:stun.l.google.com"},
 		},
 		{
-			name: "IPv6 bare without brackets with port",
+			name:        "IPv6 bare without brackets with port",
 			stunServers: []string{"2001:db8::1:19302"},
-			wantSTUN: []string{"stun:[2001:db8::1]:19302"},
+			wantSTUN:    []string{"stun:[2001:db8::1]:19302"},
 		},
 		{
-			name: "IPv6 bare without brackets without port",
+			name:        "IPv6 bare without brackets without port",
 			stunServers: []string{"2001:db8::1"},
-			wantSTUN: []string{"stun:[2001:db8::1]"},
+			wantSTUN:    []string{"stun:[2001:db8::1]"},
 		},
 	}
 
@@ -610,7 +608,7 @@ func TestHandleChunkMessage_SecurityGuards(t *testing.T) {
 	conn.cleanupInFlight(ErrConnectionClosed)
 
 	// (b) 20 simultaneous FlagStart frames claiming 64 MiB each must reject beyond cap
-	for i := 0; i < 20; i++ {
+	for i := range 20 {
 		cid := fmt.Sprintf("chunk-oom-%d", i)
 		frame := buildTestChunkFrame(protocol.FlagStart, 0, 64*1024*1024, cid, []byte("x"))
 		conn.handleChunkMessage(frame)
@@ -634,7 +632,7 @@ func TestHandleChunkMessage_SecurityGuards(t *testing.T) {
 	conn.cleanupInFlight(ErrConnectionClosed)
 
 	// Also verify count cap (MaxInFlightChunksPerPeer = 8) with small chunks
-	for i := 0; i < 20; i++ {
+	for i := range 20 {
 		cid := fmt.Sprintf("chunk-count-%d", i)
 		frame := buildTestChunkFrame(protocol.FlagStart, 0, 1024, cid, []byte("x"))
 		conn.handleChunkMessage(frame)
@@ -754,7 +752,7 @@ func TestManager_BuffersEarlyICECandidatesBeforeAnswer(t *testing.T) {
 		t.Fatalf("CreateAnswer failed: %v", err)
 	}
 
-	ansSigned, err := mgrB.signSDPPayload(sessionID, answer.Type.String(), answer.SDP)
+	ansSigned, err := mgrB.signSDPPayload("node-early-A", sessionID, answer.Type.String(), answer.SDP)
 	if err != nil {
 		t.Fatalf("signSDPPayload failed: %v", err)
 	}
@@ -848,7 +846,7 @@ func TestManager_DTLSFingerprintVerification(t *testing.T) {
 	}
 
 	// 2. Tampered DTLS fingerprint with original signature must be rejected
-	signedOffer, err := mgrA.signSDPPayload("sess-tamper", "offer", offer.SDP)
+	signedOffer, err := mgrA.signSDPPayload("dtls-B", "sess-tamper", "offer", offer.SDP)
 	if err != nil {
 		t.Fatalf("signSDPPayload failed: %v", err)
 	}
@@ -879,7 +877,7 @@ func TestManager_DTLSFingerprintVerification(t *testing.T) {
 	}
 	_, roguePriv, _ := ed25519.GenerateKey(rand.Reader)
 	roguePub := roguePriv.Public().(ed25519.PublicKey)
-	rogueSig := ed25519.Sign(roguePriv, []byte(origFP))
+	rogueSig := ed25519.Sign(roguePriv, dtlsTranscript("dtls-A", "dtls-B", "sess-rogue", "offer", origFP))
 	roguePayload, _ := json.Marshal(protocol.SDPPayload{
 		SessionID: "sess-rogue",
 		Type:      "offer",
@@ -930,7 +928,7 @@ func TestManager_GlareTieBreaker(t *testing.T) {
 		mgr.connections[sessID] = conn
 		mgr.peerSessions[remoteID] = sessID
 		mgr.mu.Unlock()
-		signed, err := mgr.signSDPPayload(sessID, "offer", offer.SDP)
+		signed, err := mgr.signSDPPayload(remoteID, sessID, "offer", offer.SDP)
 		if err != nil {
 			t.Fatalf("signSDPPayload failed: %v", err)
 		}
@@ -1098,28 +1096,28 @@ func TestPeerConnection_BoundedChunkRequestConcurrency(t *testing.T) {
 	conn := newPeerConnection("sess-sem", "local", "remote", nil, nil)
 	defer conn.Close()
 
-	var current int32
-	var maxObserved int32
-	var totalDone int32
+	var current atomic.Int32
+	var maxObserved atomic.Int32
+	var totalDone atomic.Int32
 	allDone := make(chan struct{})
 
 	const totalRequests = 12
 	conn.SetOnChunkRequest(func(chunkID string) {
-		cur := atomic.AddInt32(&current, 1)
+		cur := current.Add(1)
 		for {
-			prev := atomic.LoadInt32(&maxObserved)
-			if cur <= prev || atomic.CompareAndSwapInt32(&maxObserved, prev, cur) {
+			prev := maxObserved.Load()
+			if cur <= prev || maxObserved.CompareAndSwap(prev, cur) {
 				break
 			}
 		}
 		time.Sleep(40 * time.Millisecond)
-		atomic.AddInt32(&current, -1)
-		if atomic.AddInt32(&totalDone, 1) == totalRequests {
+		current.Add(-1)
+		if totalDone.Add(1) == totalRequests {
 			close(allDone)
 		}
 	})
 
-	for i := 0; i < totalRequests; i++ {
+	for i := range totalRequests {
 		cid := fmt.Sprintf("req-%d", i)
 		frame := make([]byte, 2+len(cid))
 		frame[0] = protocol.DataMsgChunkRequest
@@ -1131,10 +1129,10 @@ func TestPeerConnection_BoundedChunkRequestConcurrency(t *testing.T) {
 	select {
 	case <-allDone:
 	case <-time.After(3 * time.Second):
-		t.Fatalf("timed out waiting for bounded chunk requests to finish (completed %d/%d)", atomic.LoadInt32(&totalDone), totalRequests)
+		t.Fatalf("timed out waiting for bounded chunk requests to finish (completed %d/%d)", totalDone.Load(), totalRequests)
 	}
 
-	if max := atomic.LoadInt32(&maxObserved); max > MaxConcurrentChunkReqs {
+	if max := maxObserved.Load(); max > MaxConcurrentChunkReqs {
 		t.Fatalf("expected max concurrent chunk request handlers <= %d, observed %d", MaxConcurrentChunkReqs, max)
 	}
 }
@@ -1208,10 +1206,10 @@ func TestManager_ICERestartOnDisconnected(t *testing.T) {
 	}
 	defer sigA.Close()
 
-	var restartOfferCount int32
+	var restartOfferCount atomic.Int32
 	sigB, err := signaling.NewClient(hub.URL(), "ice-B", func(env protocol.Envelope) {
 		if env.Type == protocol.MsgSDPOffer {
-			atomic.AddInt32(&restartOfferCount, 1)
+			restartOfferCount.Add(1)
 		}
 		if env.Type != protocol.MsgRegisterAck {
 			if m := mBPtr.Load(); m != nil {
@@ -1241,7 +1239,7 @@ func TestManager_ICERestartOnDisconnected(t *testing.T) {
 	}
 	defer connA.Close()
 
-	before := atomic.LoadInt32(&restartOfferCount)
+	before := restartOfferCount.Load()
 	// Simulate PeerConnectionStateDisconnected firing on connA while signaling is connected
 	connA.mu.RLock()
 	internalFn := connA.onInternalStateChange
@@ -1253,7 +1251,7 @@ func TestManager_ICERestartOnDisconnected(t *testing.T) {
 
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if atomic.LoadInt32(&restartOfferCount) > before {
+		if restartOfferCount.Load() > before {
 			return
 		}
 		time.Sleep(25 * time.Millisecond)
@@ -1314,7 +1312,7 @@ func TestManager_RejectsCrossPeerSessionSpoofing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateAnswer C failed: %v", err)
 	}
-	signedAnsC, err := mgrC.signSDPPayload(sessID, "answer", ansC.SDP)
+	signedAnsC, err := mgrC.signSDPPayload("spoof-A", sessID, "answer", ansC.SDP)
 	if err != nil {
 		t.Fatalf("signSDPPayload C failed: %v", err)
 	}
@@ -1329,7 +1327,7 @@ func TestManager_RejectsCrossPeerSessionSpoofing(t *testing.T) {
 	}
 
 	// Cross-peer same-session MsgSDPOffer must also be rejected
-	signedOfferC, err := mgrC.signSDPPayload(sessID, "offer", offer.SDP)
+	signedOfferC, err := mgrC.signSDPPayload("spoof-A", sessID, "offer", offer.SDP)
 	if err != nil {
 		t.Fatalf("signSDPPayload offer C failed: %v", err)
 	}
@@ -1886,7 +1884,7 @@ func TestHandleChunkMessage_FastErrorOnRejectedFlagStart(t *testing.T) {
 	// 1. Full in-flight chunk count capacity on receiver -> SendChunk must fail fast via DataMsgChunkError
 	now := time.Now()
 	connB.inFlightMu.Lock()
-	for i := 0; i < MaxInFlightChunksPerPeer; i++ {
+	for i := range MaxInFlightChunksPerPeer {
 		id := fmt.Sprintf("fill-count-%d", i)
 		connB.inFlight[id] = &inFlightChunk{
 			chunkID:      id,
@@ -2049,5 +2047,134 @@ func TestManager_LoopbackCandidatePolicy(t *testing.T) {
 		if mgrRemote.includeLoopback {
 			t.Errorf("expected includeLoopback=false after replacing %q with remote TURN", loopbackURL)
 		}
+	}
+}
+
+func TestManager_DTLSTranscriptDomainSeparation(t *testing.T) {
+	storeDir := t.TempDir()
+	mgrA, err := NewManager(Config{NodeID: "dom-A"}, nil, nil)
+	if err != nil {
+		t.Fatalf("NewManager A failed: %v", err)
+	}
+	defer mgrA.Close()
+
+	mgrB, err := NewManager(Config{NodeID: "dom-B", StorageDir: storeDir}, nil, nil)
+	if err != nil {
+		t.Fatalf("NewManager B failed: %v", err)
+	}
+	defer mgrB.Close()
+
+	pcA, err := mgrA.api.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatalf("NewPeerConnection A failed: %v", err)
+	}
+	defer pcA.Close()
+	_, _ = pcA.CreateDataChannel("stream", nil)
+	offer, err := pcA.CreateOffer(nil)
+	if err != nil {
+		t.Fatalf("CreateOffer failed: %v", err)
+	}
+
+	signedForB, err := mgrA.signSDPPayload("dom-B", "sess-1", "offer", offer.SDP)
+	if err != nil {
+		t.Fatalf("signSDPPayload failed: %v", err)
+	}
+
+	// Wrong session ID must fail verification.
+	if err := mgrB.verifyAndPinDTLS("dom-A", "sess-wrong", "offer", signedForB); err == nil {
+		t.Fatalf("expected DTLS verification to reject mismatched sessionID")
+	}
+	// Wrong target peer must fail verification.
+	signedForC, err := mgrA.signSDPPayload("dom-C", "sess-1", "offer", offer.SDP)
+	if err != nil {
+		t.Fatalf("signSDPPayload for C failed: %v", err)
+	}
+	if err := mgrB.verifyAndPinDTLS("dom-A", "sess-1", "offer", signedForC); err == nil {
+		t.Fatalf("expected DTLS verification to reject signature bound to different target peer")
+	}
+	// Valid transcript must succeed and persist peer_keys.json.
+	if err := mgrB.verifyAndPinDTLS("dom-A", "sess-1", "offer", signedForB); err != nil {
+		t.Fatalf("expected valid domain-separated transcript to pass, got: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(storeDir, "peer_keys.json")); err != nil {
+		t.Fatalf("expected peer_keys.json to be persisted, got: %v", err)
+	}
+}
+
+func TestHandleChunkMessage_OnUnsolicitedChunkStartRejectsBeforeTempFile(t *testing.T) {
+	tmpDir := t.TempDir()
+	conn := newPeerConnection("sess-unsol-gate", "local", "remote", nil, nil)
+	conn.chunkTempDir = tmpDir
+	defer conn.Close()
+
+	var called atomic.Int32
+	conn.SetOnUnsolicitedChunkStart(func(chunkID string, totalSize uint64) error {
+		called.Add(1)
+		return errors.New("unsolicited chunk rejected")
+	})
+
+	payload := []byte("should-never-touch-disk")
+	frame := buildTestChunkFrame(protocol.FlagStart|protocol.FlagEnd, 0, uint64(len(payload)), "unsol-gate-id", payload)
+	conn.handleChunkMessage(frame)
+
+	if called.Load() != 1 {
+		t.Fatalf("expected OnUnsolicitedChunkStart to be invoked once, got %d", called.Load())
+	}
+	entries, err := os.ReadDir(tmpDir)
+	if err != nil {
+		t.Fatalf("ReadDir failed: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected zero temp files created when rejected at FlagStart, found %d", len(entries))
+	}
+	conn.inFlightMu.Lock()
+	inFlightLen := len(conn.inFlight)
+	conn.inFlightMu.Unlock()
+	if inFlightLen != 0 {
+		t.Fatalf("expected zero in-flight entries when rejected at FlagStart, found %d", inFlightLen)
+	}
+}
+
+func TestClose_NoDeadlockWithActiveCallbacks(t *testing.T) {
+	mgr, err := NewManager(Config{NodeID: "close-mgr"}, nil, nil)
+	if err != nil {
+		t.Fatalf("NewManager failed: %v", err)
+	}
+	pc, err := mgr.api.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatalf("NewPeerConnection failed: %v", err)
+	}
+	conn := newPeerConnection("sess-close-cb", "close-mgr", "peer-x", pc, mgr.tracker)
+	conn.setupHandlers()
+	mgr.bindPeerConnectionLifecycle(conn, "peer-x", "sess-close-cb")
+
+	callbackDone := make(chan struct{})
+	conn.SetOnStateChange(func(state webrtc.PeerConnectionState) {
+		if state == webrtc.PeerConnectionStateClosed {
+			// Re-entering Manager under active close callback must not deadlock.
+			_ = mgr.ActivePeers()
+			select {
+			case <-callbackDone:
+			default:
+				close(callbackDone)
+			}
+		}
+	})
+
+	mgr.mu.Lock()
+	mgr.connections["sess-close-cb"] = conn
+	mgr.peerSessions["peer-x"] = "sess-close-cb"
+	mgr.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		_ = mgr.Close()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("Manager.Close() deadlocked with active callbacks")
 	}
 }

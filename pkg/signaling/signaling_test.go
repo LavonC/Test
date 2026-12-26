@@ -10,12 +10,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -783,7 +783,7 @@ func TestHub_ConcurrentPersistentTOFU_NoLostKeys(t *testing.T) {
 	const totalNodes = 12
 	var wg sync.WaitGroup
 	clients := make([]*Client, totalNodes)
-	for i := 0; i < totalNodes; i++ {
+	for i := range totalNodes {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
@@ -945,7 +945,7 @@ func TestSignaling_TURNCredentialRefresh(t *testing.T) {
 		t.Fatalf("expected 1 initial TURN server, got %d", len(initServers))
 	}
 	initUser := initServers[0].Username
-	initExpiryStr := strings.SplitN(initUser, ":", 2)[0]
+	initExpiryStr, _, _ := strings.Cut(initUser, ":")
 	initExpiry, err := strconv.ParseInt(initExpiryStr, 10, 64)
 	if err != nil {
 		t.Fatalf("invalid initial TURN username %q: %v", initUser, err)
@@ -973,7 +973,7 @@ func TestSignaling_TURNCredentialRefresh(t *testing.T) {
 		t.Errorf("refreshed TURN credential mismatch: got %q, want %q", ts.Credential, expectedCred)
 	}
 
-	newExpiryStr := strings.SplitN(ts.Username, ":", 2)[0]
+	newExpiryStr, _, _ := strings.Cut(ts.Username, ":")
 	newExpiry, err := strconv.ParseInt(newExpiryStr, 10, 64)
 	if err != nil {
 		t.Fatalf("invalid refreshed TURN username %q: %v", ts.Username, err)
@@ -1124,7 +1124,6 @@ func TestHub_BoundedClientAndPinnedKeyCaps(t *testing.T) {
 	if err := hub.PinPublicKey("cap-node-5", pub4); err == nil {
 		t.Fatalf("expected PinPublicKey to fail when pinned keys cap reached")
 	}
-	_ = fmt.Sprintf("verified")
 }
 
 func TestClient_SendNotConnectedAndQueryPeersWSFallback(t *testing.T) {
@@ -1172,13 +1171,7 @@ func TestClient_SendNotConnectedAndQueryPeersWSFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected QueryPeers WS fallback to succeed, got: %v", err)
 	}
-	found := false
-	for _, id := range nodes {
-		if id == "sync-turn-node" {
-			found = true
-			break
-		}
-	}
+	found := slices.Contains(nodes, "sync-turn-node")
 	if !found {
 		t.Fatalf("expected sync-turn-node in WS fallback peer list, got %v", nodes)
 	}

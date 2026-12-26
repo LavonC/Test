@@ -11,10 +11,6 @@ import (
 	"time"
 )
 
-var (
-	modKernel32 = syscall.NewLazyDLL("kernel32.dll")
-)
-
 // ProbeHardware discovers GPU adapters, VRAM, and supported compute backends on Windows.
 func ProbeHardware(ctx context.Context) (GPUProfile, error) {
 	profile := GPUProfile{

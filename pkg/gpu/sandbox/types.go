@@ -1,3 +1,4 @@
+// Package sandbox enforces OS-level process isolation and resource limits for GPU jobs.
 package sandbox
 
 // SandboxConfig controls OS-level process isolation and resource governance.

@@ -1,3 +1,4 @@
+// Package protocol defines signaling JSON messages and binary chunk wire framing.
 package protocol
 
 import "encoding/json"

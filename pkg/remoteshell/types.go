@@ -1,4 +1,4 @@
-// language: Go, file: pkg/remoteshell/types.go, runtime: Go 1.22+, target: Windows/Linux/macOS
+// Package remoteshell provides allowlisted cross-platform remote shell execution.
 package remoteshell
 
 import (
@@ -98,7 +98,7 @@ func EncodeResponse(resp ShellResponse) ([]byte, error) {
 	}
 
 	budget := 24 * 1024
-	for attempt := 0; attempt < 5; attempt++ {
+	for range 5 {
 		trimmed := resp
 		trimmed.Stdout = trimTo(trimmed.Stdout, budget)
 		trimmed.Stderr = trimTo(trimmed.Stderr, budget)

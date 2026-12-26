@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -45,21 +46,21 @@ type coordProbeCache struct {
 
 // ServerState encapsulates the active node and GUI runtime state.
 type ServerState struct {
-	mu             sync.RWMutex
-	node           *node.Node
-	nodeConfig     node.NodeConfig
-	gpuEnabled     bool
-	gpuConfig      gpu.ManagerConfig
-	coordinatorURL string
-	sessionToken   string
-	activePort     int
-	upgrader       websocket.Upgrader
-	wsClients      map[*wsClient]bool
-	wsMu           sync.Mutex
-	eventLog       []EventMessage
-	pendingPings   map[string]chan time.Duration
-	pingMu         sync.Mutex
-	httpClient     *http.Client
+	mu                  sync.RWMutex
+	node                *node.Node
+	nodeConfig          node.NodeConfig
+	gpuEnabled          bool
+	gpuConfig           gpu.ManagerConfig
+	coordinatorURL      string
+	sessionToken        string
+	activePort          int
+	upgrader            websocket.Upgrader
+	wsClients           map[*wsClient]bool
+	wsMu                sync.Mutex
+	eventLog            []EventMessage
+	pendingPings        map[string]chan time.Duration
+	pingMu              sync.Mutex
+	httpClient          *http.Client
 	localShellExec      *remoteshell.SystemExecutor
 	coordCacheMu        sync.Mutex
 	coordCache          coordProbeCache
@@ -223,13 +224,13 @@ func NewServerState(n *node.Node, nCfg node.NodeConfig, gpuEnabled bool, gCfg gp
 
 	n.SetOnStreamMessage(func(peerID string, data []byte) {
 		msg := string(data)
-		if strings.HasPrefix(msg, "__PING__:") {
-			ts := strings.TrimPrefix(msg, "__PING__:")
+		if after, ok := strings.CutPrefix(msg, "__PING__:"); ok {
+			ts := after
 			_ = n.SendStream(peerID, []byte("__PONG__:"+ts))
 			return
 		}
-		if strings.HasPrefix(msg, "__PONG__:") {
-			parts := strings.Split(strings.TrimPrefix(msg, "__PONG__:"), ":")
+		if after, ok := strings.CutPrefix(msg, "__PONG__:"); ok {
+			parts := strings.Split(after, ":")
 			if len(parts) >= 2 {
 				pingID := parts[1]
 				s.pingMu.Lock()
@@ -326,8 +327,8 @@ func (s *ServerState) authMiddleware(next http.HandlerFunc, allowedMethods ...st
 		if expectedToken != "" {
 			token := ""
 			authHdr := r.Header.Get("Authorization")
-			if strings.HasPrefix(authHdr, "Bearer ") {
-				token = strings.TrimPrefix(authHdr, "Bearer ")
+			if after, ok := strings.CutPrefix(authHdr, "Bearer "); ok {
+				token = after
 			} else if r.URL.Path == "/api/events" {
 				token = r.URL.Query().Get("token")
 			}
@@ -340,13 +341,7 @@ func (s *ServerState) authMiddleware(next http.HandlerFunc, allowedMethods ...st
 
 		// 3. Enforce allowed HTTP methods
 		if len(allowedMethods) > 0 {
-			methodAllowed := false
-			for _, m := range allowedMethods {
-				if r.Method == m {
-					methodAllowed = true
-					break
-				}
-			}
+			methodAllowed := slices.Contains(allowedMethods, r.Method)
 			if !methodAllowed {
 				w.Header().Set("Allow", strings.Join(allowedMethods, ", "))
 				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -543,10 +538,10 @@ func (s *ServerState) handleCoordinatorStatus(w http.ResponseWriter, r *http.Req
 	s.mu.RUnlock()
 
 	httpURL := coordURL
-	if strings.HasPrefix(httpURL, "wss://") {
-		httpURL = "https://" + strings.TrimPrefix(httpURL, "wss://")
-	} else if strings.HasPrefix(httpURL, "ws://") {
-		httpURL = "http://" + strings.TrimPrefix(httpURL, "ws://")
+	if after, ok := strings.CutPrefix(httpURL, "wss://"); ok {
+		httpURL = "https://" + after
+	} else if after, ok := strings.CutPrefix(httpURL, "ws://"); ok {
+		httpURL = "http://" + after
 	}
 	httpURL = strings.TrimSuffix(httpURL, "/ws")
 
@@ -591,7 +586,8 @@ func (s *ServerState) handleCoordinatorStatus(w http.ResponseWriter, r *http.Req
 				nodesResp, err := client.Do(req)
 				if err == nil {
 					defer nodesResp.Body.Close()
-					if nodesResp.StatusCode == http.StatusOK {
+					switch nodesResp.StatusCode {
+					case http.StatusOK:
 						var nData struct {
 							Count int      `json:"count"`
 							Nodes []string `json:"nodes"`
@@ -600,7 +596,7 @@ func (s *ServerState) handleCoordinatorStatus(w http.ResponseWriter, r *http.Req
 							fleetCount = nData.Count
 							nodeIDs = nData.Nodes
 						}
-					} else if nodesResp.StatusCode == http.StatusUnauthorized {
+					case http.StatusUnauthorized:
 						status = "AUTH_REQUIRED"
 						authRequired = true
 					}
@@ -676,8 +672,8 @@ func (s *ServerState) handleCoordinatorStatus(w http.ResponseWriter, r *http.Req
 		coordHost = u.Host
 	} else {
 		trimmed := strings.TrimPrefix(strings.TrimPrefix(coordURL, "wss://"), "ws://")
-		if idx := strings.Index(trimmed, "/"); idx != -1 {
-			coordHost = trimmed[:idx]
+		if before, _, ok := strings.Cut(trimmed, "/"); ok {
+			coordHost = before
 		} else {
 			coordHost = trimmed
 		}
@@ -805,13 +801,7 @@ func (s *ServerState) handleWorkerSettings(w http.ResponseWriter, r *http.Reques
 		s.node.SetCodeAllowlist(clean...)
 
 		allowlist := s.node.CodeAllowlist()
-		wildcard := false
-		for _, p := range allowlist {
-			if p == "*" {
-				wildcard = true
-				break
-			}
-		}
+		wildcard := slices.Contains(allowlist, "*")
 		state := map[string]any{
 			"code_allowlist":   allowlist,
 			"docker_active":    s.node.CodeExecutorActive(),
@@ -824,13 +814,7 @@ func (s *ServerState) handleWorkerSettings(w http.ResponseWriter, r *http.Reques
 	}
 
 	allowlist := s.node.CodeAllowlist()
-	wildcard := false
-	for _, p := range allowlist {
-		if p == "*" {
-			wildcard = true
-			break
-		}
-	}
+	wildcard := slices.Contains(allowlist, "*")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"code_allowlist":   allowlist,
 		"docker_active":    s.node.CodeExecutorActive(),
@@ -993,7 +977,7 @@ func (s *ServerState) handlePeerPing(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	nowNano := fmt.Sprintf("%d", time.Now().UnixNano())
-	err := s.node.SendStream(body.PeerID, []byte(fmt.Sprintf("__PING__:%s:%s", nowNano, pingID)))
+	err := s.node.SendStream(body.PeerID, fmt.Appendf(nil, "__PING__:%s:%s", nowNano, pingID))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
@@ -1151,12 +1135,7 @@ func (s *ServerState) handleGPURun(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *ServerState) isPeerConnected(peerID string) bool {
-	for _, p := range s.node.GetConnectedPeers() {
-		if p == peerID {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(s.node.GetConnectedPeers(), peerID)
 }
 
 func (s *ServerState) handleCodeRun(w http.ResponseWriter, r *http.Request) {

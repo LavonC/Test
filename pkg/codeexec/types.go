@@ -1,3 +1,4 @@
+// Package codeexec defines request/response contracts and Docker OCI sandboxing for remote code execution.
 package codeexec
 
 import (

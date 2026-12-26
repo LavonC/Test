@@ -264,7 +264,7 @@ func TestBlobStore_ConcurrentAccess(t *testing.T) {
 	var wg sync.WaitGroup
 	count := 20
 
-	for i := 0; i < count; i++ {
+	for i := range count {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
@@ -365,15 +365,13 @@ func TestBlobStore_ConcurrentSameBlobPut(t *testing.T) {
 
 	var wg sync.WaitGroup
 	workers := 10
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range workers {
+		wg.Go(func() {
 			_, putErr := store.Put(cid, bytes.NewReader(data))
 			if putErr != nil {
 				t.Errorf("concurrent put failed: %v", putErr)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 
@@ -698,4 +696,91 @@ func TestBlobStore_ConcurrentStagingBoundedByQuota(t *testing.T) {
 	if _, err := store.Put("staged-blob-3", bytes.NewReader(bytes.Repeat([]byte("C"), 300))); err != nil {
 		t.Fatalf("expected 300-byte Put within remaining quota to succeed, got: %v", err)
 	}
+}
+
+func TestBlobStore_CaseCollisionAndPersistedChecksum(t *testing.T) {
+	root := t.TempDir()
+	store, err := NewDiskBlobStore(Config{
+		RootDir:    root,
+		QuotaBytes: 1024 * 1024,
+	})
+	if err != nil {
+		t.Fatalf("NewDiskBlobStore failed: %v", err)
+	}
+
+	// Mixed-case non-64-char IDs must be rejected so NTFS/APFS cannot collide.
+	if _, err := store.Put("CustomID", bytes.NewReader([]byte("mixed"))); !errors.Is(err, ErrInvalidID) {
+		t.Fatalf("expected ErrInvalidID for mixed-case non-64-char ID, got: %v", err)
+	}
+	if _, err := store.Put("customid", bytes.NewReader([]byte("original-payload"))); err != nil {
+		t.Fatalf("expected lowercase customid Put to succeed, got: %v", err)
+	}
+	if _, err := store.Put("CustomID", bytes.NewReader([]byte("overwrite"))); !errors.Is(err, ErrInvalidID) {
+		t.Fatalf("expected ErrInvalidID for colliding mixed-case ID, got: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	// Corrupt the non-64-char blob on disk before reopening.
+	blobPath := filepath.Join(root, "data", "cu", "st", "customid")
+	if err := os.WriteFile(blobPath, []byte("corrupted-after-restart"), 0644); err != nil {
+		t.Fatalf("failed to corrupt blob on disk: %v", err)
+	}
+
+	reopened, err := NewDiskBlobStore(Config{
+		RootDir:    root,
+		QuotaBytes: 1024 * 1024,
+	})
+	if err != nil {
+		t.Fatalf("reopen failed: %v", err)
+	}
+	defer reopened.Close()
+
+	valid, err := reopened.Verify("customid")
+	if err != nil {
+		t.Fatalf("Verify returned unexpected error: %v", err)
+	}
+	if valid {
+		t.Fatalf("expected Verify to detect bit-rot on non-64-char blob via persisted checksums.json")
+	}
+}
+
+func TestBlobStore_VerifyLockFree(t *testing.T) {
+	root := t.TempDir()
+	store, err := NewDiskBlobStore(Config{
+		RootDir:    root,
+		QuotaBytes: 10 * 1024 * 1024,
+	})
+	if err != nil {
+		t.Fatalf("NewDiskBlobStore failed: %v", err)
+	}
+	defer store.Close()
+
+	data := bytes.Repeat([]byte("lock-free-verify-"), 4096)
+	h := sha256.Sum256(data)
+	cid := hex.EncodeToString(h[:])
+	if _, err := store.Put(cid, bytes.NewReader(data)); err != nil {
+		t.Fatalf("Put failed: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range 20 {
+				ok, err := store.Verify(cid)
+				if err != nil || !ok {
+					t.Errorf("concurrent Verify failed: ok=%v err=%v", ok, err)
+				}
+			}
+		})
+	}
+	for range 20 {
+		_ = store.Usage()
+		if _, err := store.Put("other-small-id", bytes.NewReader([]byte("x"))); err != nil {
+			t.Fatalf("concurrent Put failed: %v", err)
+		}
+		_ = store.Delete("other-small-id")
+	}
+	wg.Wait()
 }

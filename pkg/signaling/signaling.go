@@ -1,3 +1,4 @@
+// Package signaling implements the WSS signaling hub and client with Ed25519 TOFU authentication.
 package signaling
 
 import (
@@ -9,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	mrand "math/rand"
 	"net"
 	"net/http"
@@ -181,8 +183,8 @@ func NewHubWithConfig(cfg HubConfig) (*Hub, error) {
 		if token != "" {
 			reqToken := ""
 			authHeader := r.Header.Get("Authorization")
-			if strings.HasPrefix(authHeader, "Bearer ") {
-				reqToken = strings.TrimPrefix(authHeader, "Bearer ")
+			if after, ok := strings.CutPrefix(authHeader, "Bearer "); ok {
+				reqToken = after
 			}
 			if subtle.ConstantTimeCompare([]byte(reqToken), []byte(token)) != 1 {
 				http.Error(w, "Unauthorized", http.StatusUnauthorized)
@@ -201,7 +203,7 @@ func NewHubWithConfig(cfg HubConfig) (*Hub, error) {
 		}
 		h.mu.RUnlock()
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		_ = json.NewEncoder(w).Encode(map[string]any{
 			"count":       len(nodes),
 			"nodes":       nodes,
 			"public_keys": pubKeys,
@@ -289,9 +291,7 @@ func (h *Hub) persistPinnedKeys() error {
 
 	h.mu.RLock()
 	snapshot := make(map[string]string, len(h.pinnedKeys))
-	for k, v := range h.pinnedKeys {
-		snapshot[k] = v
-	}
+	maps.Copy(snapshot, h.pinnedKeys)
 	h.mu.RUnlock()
 
 	dir := filepath.Dir(h.pinnedKeysPath)
@@ -341,8 +341,8 @@ func (h *Hub) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	if token != "" {
 		reqToken := ""
 		authHeader := r.Header.Get("Authorization")
-		if strings.HasPrefix(authHeader, "Bearer ") {
-			reqToken = strings.TrimPrefix(authHeader, "Bearer ")
+		if after, ok := strings.CutPrefix(authHeader, "Bearer "); ok {
+			reqToken = after
 		}
 		if subtle.ConstantTimeCompare([]byte(reqToken), []byte(token)) != 1 {
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
@@ -1041,10 +1041,7 @@ func (c *Client) scheduleTURNRefresh(ttlSeconds int64) {
 	if ttlSeconds <= 0 {
 		ttlSeconds = 3600
 	}
-	delay := time.Duration(ttlSeconds) * 750 * time.Millisecond
-	if delay < 100*time.Millisecond {
-		delay = 100 * time.Millisecond
-	}
+	delay := max(time.Duration(ttlSeconds)*750*time.Millisecond, 100*time.Millisecond)
 	select {
 	case <-c.turnRefreshCh:
 	default:
@@ -1186,10 +1183,7 @@ func (c *Client) reconnect() {
 		c.mu.Unlock()
 
 		jitter := time.Duration(mrand.Int63n(int64(250 * time.Millisecond)))
-		sleepDuration := backoff + jitter
-		if sleepDuration > maxBackoff {
-			sleepDuration = maxBackoff
-		}
+		sleepDuration := min(backoff+jitter, maxBackoff)
 
 		select {
 		case <-c.reconnectCtx.Done():

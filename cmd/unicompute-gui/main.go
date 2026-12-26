@@ -40,6 +40,8 @@ func main() {
 	enableRemoteShell := flag.Bool("enable-remote-shell", false, "Enable remote shell execution on this node (requires allowlist)")
 	shellAllowlist := flag.String("shell-allowlist", "", "Comma-separated peer IDs allowed to execute remote shell commands")
 	allowUnsolicitedChunks := flag.Bool("allow-unsolicited-chunks", false, "Allow peers to push unsolicited chunks to local storage (capped at 64 MiB/peer)")
+	allowBlobFetch := flag.Bool("allow-blob-fetch", true, "Allow connected peers to fetch blobs from this node")
+	blobAllowlist := flag.String("blob-allowlist", "", "Comma-separated peer IDs allowed to fetch blobs when -allow-blob-fetch is false")
 	headless := flag.Bool("headless", false, "Run in headless server mode without launching desktop window")
 	port := flag.Int("port", 23080, "Port for GUI web server")
 	listenHost := flag.String("listen", "127.0.0.1", "Host interface to bind the GUI server to (use 0.0.0.0 for LAN)")
@@ -70,7 +72,7 @@ func main() {
 
 	var stunListV4 []string
 	if *stunServer != "" {
-		for _, s := range strings.Split(*stunServer, ",") {
+		for s := range strings.SplitSeq(*stunServer, ",") {
 			if s = strings.TrimSpace(s); s != "" {
 				stunListV4 = append(stunListV4, s)
 			}
@@ -79,7 +81,7 @@ func main() {
 
 	var stunListV6 []string
 	if *stunServer6 != "" {
-		for _, s := range strings.Split(*stunServer6, ",") {
+		for s := range strings.SplitSeq(*stunServer6, ",") {
 			if s = strings.TrimSpace(s); s != "" {
 				stunListV6 = append(stunListV6, s)
 			}
@@ -88,28 +90,38 @@ func main() {
 
 	var shellList []string
 	if *shellAllowlist != "" {
-		for _, s := range strings.Split(*shellAllowlist, ",") {
+		for s := range strings.SplitSeq(*shellAllowlist, ",") {
 			if s = strings.TrimSpace(s); s != "" {
 				shellList = append(shellList, s)
 			}
 		}
 	}
 
+	var blobAllow []string
+	if *blobAllowlist != "" {
+		for s := range strings.SplitSeq(*blobAllowlist, ",") {
+			if s = strings.TrimSpace(s); s != "" {
+				blobAllow = append(blobAllow, s)
+			}
+		}
+	}
+
 	quotaBytes := *quotaGB * 1024 * 1024 * 1024
 	nodeCfg := node.NodeConfig{
-		NodeID:            *nodeID,
-		PoolID:            *poolID,
-		StorageDir:        *storageDir,
-		StorageQuota:      quotaBytes,
-		SignalingURL:      *signalingURL,
-		AuthToken:         *authToken,
+		NodeID:                          *nodeID,
+		PoolID:                          *poolID,
+		StorageDir:                      *storageDir,
+		StorageQuota:                    quotaBytes,
+		SignalingURL:                    *signalingURL,
+		AuthToken:                       *authToken,
 		STUNServersV4:                   stunListV4,
 		STUNServersV6:                   stunListV6,
 		EnableRemoteShell:               *enableRemoteShell,
 		ShellAllowlist:                  shellList,
 		AllowUnsolicitedChunks:          *allowUnsolicitedChunks,
-		DisableUnsolicitedChunks:        !*allowUnsolicitedChunks,
 		MaxUnsolicitedChunkBytesPerPeer: node.DefaultMaxUnsolicitedChunkBytesPerPeer,
+		AllowPublicBlobFetch:            *allowBlobFetch,
+		BlobFetchAllowlist:              blobAllow,
 	}
 
 	n, err := node.NewNode(nodeCfg)
@@ -144,7 +156,7 @@ func main() {
 		if err := codeexec.CheckDocker(dockerCtx); err == nil {
 			var allowedPeers []string
 			if *codeAllowlist != "" {
-				for _, p := range strings.Split(*codeAllowlist, ",") {
+				for p := range strings.SplitSeq(*codeAllowlist, ",") {
 					if p = strings.TrimSpace(p); p != "" {
 						allowedPeers = append(allowedPeers, p)
 					}

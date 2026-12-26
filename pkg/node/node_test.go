@@ -173,11 +173,13 @@ func TestNode_EndToEndChunkExchange(t *testing.T) {
 
 	// 2. Initialize Node 1 and Node 2
 	n1, err := NewNode(NodeConfig{
-		NodeID:       "peer-node-1",
-		PoolID:       "academic-pool-01",
-		StorageDir:   storeDir1,
-		StorageQuota: 50 * 1024 * 1024,
-		SignalingURL: sigURL,
+		NodeID:                 "peer-node-1",
+		PoolID:                 "academic-pool-01",
+		StorageDir:             storeDir1,
+		StorageQuota:           50 * 1024 * 1024,
+		SignalingURL:           sigURL,
+		AllowUnsolicitedChunks: true,
+		AllowPublicBlobFetch:   true,
 	})
 	if err != nil {
 		t.Fatalf("failed to create node 1: %v", err)
@@ -185,11 +187,13 @@ func TestNode_EndToEndChunkExchange(t *testing.T) {
 	defer n1.Close()
 
 	n2, err := NewNode(NodeConfig{
-		NodeID:       "peer-node-2",
-		PoolID:       "academic-pool-01",
-		StorageDir:   storeDir2,
-		StorageQuota: 50 * 1024 * 1024,
-		SignalingURL: sigURL,
+		NodeID:                 "peer-node-2",
+		PoolID:                 "academic-pool-01",
+		StorageDir:             storeDir2,
+		StorageQuota:           50 * 1024 * 1024,
+		SignalingURL:           sigURL,
+		AllowUnsolicitedChunks: true,
+		AllowPublicBlobFetch:   true,
 	})
 	if err != nil {
 		t.Fatalf("failed to create node 2: %v", err)
@@ -354,11 +358,13 @@ func TestNode_InvariantCP1_CoordinatorFailureResilience(t *testing.T) {
 	sigURL := hub.URL()
 
 	n1, err := NewNode(NodeConfig{
-		NodeID:       "node-cp1-A",
-		PoolID:       "pool-alpha",
-		StorageDir:   storeDir1,
-		StorageQuota: 50 * 1024 * 1024,
-		SignalingURL: sigURL,
+		NodeID:                 "node-cp1-A",
+		PoolID:                 "pool-alpha",
+		StorageDir:             storeDir1,
+		StorageQuota:           50 * 1024 * 1024,
+		SignalingURL:           sigURL,
+		AllowUnsolicitedChunks: true,
+		AllowPublicBlobFetch:   true,
 	})
 	if err != nil {
 		t.Fatalf("failed to create node 1: %v", err)
@@ -366,11 +372,13 @@ func TestNode_InvariantCP1_CoordinatorFailureResilience(t *testing.T) {
 	defer n1.Close()
 
 	n2, err := NewNode(NodeConfig{
-		NodeID:       "node-cp1-B",
-		PoolID:       "pool-alpha",
-		StorageDir:   storeDir2,
-		StorageQuota: 50 * 1024 * 1024,
-		SignalingURL: sigURL,
+		NodeID:                 "node-cp1-B",
+		PoolID:                 "pool-alpha",
+		StorageDir:             storeDir2,
+		StorageQuota:           50 * 1024 * 1024,
+		SignalingURL:           sigURL,
+		AllowUnsolicitedChunks: true,
+		AllowPublicBlobFetch:   true,
 	})
 	if err != nil {
 		t.Fatalf("failed to create node 2: %v", err)
@@ -728,10 +736,10 @@ func TestNode_ConnectPeer_SingleOnPeerConnectedCallback(t *testing.T) {
 	}
 	defer n2.Close()
 
-	var n1ConnectedCount int32
+	var n1ConnectedCount atomic.Int32
 	n1.SetOnPeerConnected(func(peerID string) {
 		if peerID == "single-cb-node-2" {
-			atomic.AddInt32(&n1ConnectedCount, 1)
+			n1ConnectedCount.Add(1)
 		}
 	})
 
@@ -755,7 +763,7 @@ func TestNode_ConnectPeer_SingleOnPeerConnectedCallback(t *testing.T) {
 
 	time.Sleep(300 * time.Millisecond)
 
-	count := atomic.LoadInt32(&n1ConnectedCount)
+	count := n1ConnectedCount.Load()
 	if count != 1 {
 		t.Fatalf("expected SetOnPeerConnected to fire exactly 1 time, got %d", count)
 	}
@@ -996,9 +1004,9 @@ func TestNode_FailedConnectPeerDoesNotFireOnPeerConnected(t *testing.T) {
 	}
 	defer n.Close()
 
-	var fired int32
+	var fired atomic.Int32
 	n.SetOnPeerConnected(func(peerID string) {
-		atomic.AddInt32(&fired, 1)
+		fired.Add(1)
 	})
 
 	if err := n.Start(context.Background()); err != nil {
@@ -1013,7 +1021,7 @@ func TestNode_FailedConnectPeerDoesNotFireOnPeerConnected(t *testing.T) {
 		t.Fatalf("expected ConnectPeer to nonexistent peer to fail")
 	}
 
-	if got := atomic.LoadInt32(&fired); got != 0 {
+	if got := fired.Load(); got != 0 {
 		t.Fatalf("expected onPeerConnected NOT to fire on failed ConnectPeer, got %d", got)
 	}
 }
@@ -1038,14 +1046,14 @@ func TestNode_UnsolicitedChunkGuards(t *testing.T) {
 	}
 	defer nSender.Close()
 
-	// Receiver 1: DisableUnsolicitedChunks = true
+	// Receiver 1: fail-closed default (AllowUnsolicitedChunks = false)
 	nBlocked, err := NewNode(NodeConfig{
-		NodeID:                   "unsol-blocked",
-		PoolID:                   "pool-u",
-		StorageDir:               filepath.Join(tmpDir, "blocked"),
-		StorageQuota:             10 * 1024 * 1024,
-		SignalingURL:             hub.URL(),
-		DisableUnsolicitedChunks: true,
+		NodeID:                 "unsol-blocked",
+		PoolID:                 "pool-u",
+		StorageDir:             filepath.Join(tmpDir, "blocked"),
+		StorageQuota:           10 * 1024 * 1024,
+		SignalingURL:           hub.URL(),
+		AllowUnsolicitedChunks: false,
 	})
 	if err != nil {
 		t.Fatalf("NewNode blocked failed: %v", err)
@@ -1059,6 +1067,7 @@ func TestNode_UnsolicitedChunkGuards(t *testing.T) {
 		StorageDir:                      filepath.Join(tmpDir, "capped"),
 		StorageQuota:                    10 * 1024 * 1024,
 		SignalingURL:                    hub.URL(),
+		AllowUnsolicitedChunks:          true,
 		MaxUnsolicitedChunkBytesPerPeer: 100,
 	})
 	if err != nil {
@@ -1208,11 +1217,12 @@ func TestNode_ChunkAckFailurePropagation(t *testing.T) {
 
 	// Receiver has tiny 10-byte quota so Put fails with ErrQuotaExceeded
 	nRecv, err := NewNode(NodeConfig{
-		NodeID:       "ack-fail-recv",
-		PoolID:       "pool-ack",
-		StorageDir:   filepath.Join(tmpDir, "recv"),
-		StorageQuota: 10,
-		SignalingURL: hub.URL(),
+		NodeID:                 "ack-fail-recv",
+		PoolID:                 "pool-ack",
+		StorageDir:             filepath.Join(tmpDir, "recv"),
+		StorageQuota:           10,
+		SignalingURL:           hub.URL(),
+		AllowUnsolicitedChunks: true,
 	})
 	if err != nil {
 		t.Fatalf("NewNode recv failed: %v", err)
@@ -1766,5 +1776,3 @@ func TestNode_ReconnectSignalingWithTURN_NoDeadlock(t *testing.T) {
 		t.Fatalf("expected ReconnectSignaling to populate DynamicTURNServers immediately, got %+v", got)
 	}
 }
-
-

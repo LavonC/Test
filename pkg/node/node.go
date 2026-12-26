@@ -1,3 +1,4 @@
+// Package node implements the Objective 1 UniCompute peer node combining storage, signaling, NAT, and WebRTC transport.
 package node
 
 import (
@@ -36,20 +37,21 @@ var _ Substrate = (*Node)(nil)
 
 // NodeConfig specifies configuration parameters for an Objective 1 Peer Node.
 type NodeConfig struct {
-	NodeID            string
-	PoolID            string
-	StorageDir        string
-	StorageQuota      int64 // Quota in bytes
-	SignalingURL      string
-	AuthToken         string // Cluster auth secret token
-	STUNServersV4     []string
-	STUNServersV6     []string
-	TURNServers       []transport.TURNServerConfig
-	EnableRemoteShell               bool          // Opt-in gate for remote shell execution
-	ShellAllowlist                  []string      // Explicit peer IDs allowed to execute shell commands
-	AllowUnsolicitedChunks          bool          // Explicit opt-in for unsolicited OnChunkReceived disk writes
-	DisableUnsolicitedChunks        bool          // Reject unsolicited OnChunkReceived disk writes unless AllowUnsolicitedChunks is true
-	MaxUnsolicitedChunkBytesPerPeer int64         // Per-peer byte cap for unsolicited chunk writes (default 64 MiB)
+	NodeID                          string
+	PoolID                          string
+	StorageDir                      string
+	StorageQuota                    int64 // Quota in bytes
+	SignalingURL                    string
+	AuthToken                       string // Cluster auth secret token
+	STUNServersV4                   []string
+	STUNServersV6                   []string
+	TURNServers                     []transport.TURNServerConfig
+	EnableRemoteShell               bool     // Opt-in gate for remote shell execution
+	ShellAllowlist                  []string // Explicit peer IDs allowed to execute shell commands
+	AllowUnsolicitedChunks          bool     // Explicit opt-in for unsolicited OnChunkReceived disk writes (default false = fail-closed)
+	MaxUnsolicitedChunkBytesPerPeer int64    // Per-peer byte cap for unsolicited chunk writes (default 64 MiB)
+	AllowPublicBlobFetch            bool     // Allow any connected peer to fetch blobs via OnChunkRequest
+	BlobFetchAllowlist              []string // Explicit peer IDs allowed to fetch blobs when AllowPublicBlobFetch is false
 }
 
 type pendingShellResult struct {
@@ -60,35 +62,39 @@ type pendingShellResult struct {
 // Node represents a full Objective 1 peer node combining storage substrate,
 // NAT classification, WebRTC P2P transport, relay fallback, and path instrumentation.
 type Node struct {
-	mu          sync.RWMutex
-	cfg         NodeConfig
-	store       blobstore.Store
-	transport   *transport.Manager
-	signaling   *signaling.Client
-	classifier  *nat.Classifier
-	natReport   *nat.NATReport
-	tracker          *instrumentation.Tracker
-	privKey          ed25519.PrivateKey
-	unsolicitedBytes map[string]int64
+	mu                sync.RWMutex
+	cfg               NodeConfig
+	store             blobstore.Store
+	transport         *transport.Manager
+	signaling         *signaling.Client
+	classifier        *nat.Classifier
+	natReport         *nat.NATReport
+	tracker           *instrumentation.Tracker
+	privKey           ed25519.PrivateKey
+	unsolicitedBytes  map[string]int64
+	unsolicitedOwners map[string]string
+	unsolicitedSizes  map[string]int64
 
-	onChunkRecv func(peerID, chunkID string, size int64)
-	onStreamMsg func(peerID string, data []byte)
-	onPeerConn  func(peerID string)
-	onPeerDisc  func(peerID string)
+	onChunkRecv  func(peerID, chunkID string, size int64)
+	onStreamMsg  func(peerID string, data []byte)
+	onPeerConn   func(peerID string)
+	onPeerDisc   func(peerID string)
+	onGPUPreempt func(jobID, reason string)
 
-	fleetNodes      map[string]bool
-	onFleetPeerJoin func(peerID string)
-	onFleetPeerLeft func(peerID string)
+	fleetNodes       map[string]bool
+	blobFetchAllowed map[string]struct{}
+	onFleetPeerJoin  func(peerID string)
+	onFleetPeerLeft  func(peerID string)
 
 	shellExecutor     remoteshell.Executor
 	shellAllowedPeers map[string]struct{}
 	codeExecutor      codeexec.Executor
-	codeAllowedPeers map[string]struct{}
-	pendingCodeMu    sync.Mutex
-	pendingCode      map[string]pendingCodeResult
-	pendingExecsMu   sync.Mutex
-	pendingExecs     map[string]pendingShellResult
-	gpuManager       *gpu.Manager
+	codeAllowedPeers  map[string]struct{}
+	pendingCodeMu     sync.Mutex
+	pendingCode       map[string]pendingCodeResult
+	pendingExecsMu    sync.Mutex
+	pendingExecs      map[string]pendingShellResult
+	gpuManager        *gpu.Manager
 
 	started bool
 	closed  bool
@@ -131,6 +137,14 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		}
 	}
 
+	blobFetchAllowed := make(map[string]struct{}, len(cfg.BlobFetchAllowlist))
+	for _, id := range cfg.BlobFetchAllowlist {
+		id = strings.TrimSpace(id)
+		if id != "" {
+			blobFetchAllowed[id] = struct{}{}
+		}
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	n := &Node{
 		cfg:               cfg,
@@ -139,7 +153,10 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		tracker:           tracker,
 		classifier:        classifier,
 		unsolicitedBytes:  make(map[string]int64),
+		unsolicitedOwners: make(map[string]string),
+		unsolicitedSizes:  make(map[string]int64),
 		fleetNodes:        make(map[string]bool),
+		blobFetchAllowed:  blobFetchAllowed,
 		shellExecutor:     remoteshell.NewSystemExecutor(),
 		shellAllowedPeers: shellAllowed,
 		codeAllowedPeers:  make(map[string]struct{}),
@@ -171,6 +188,7 @@ func (n *Node) ensureTransportLocked() (*transport.Manager, error) {
 		PrivateKey:    n.privKey,
 		IsBehindCGNAT: n.natReport != nil && n.natReport.IsBehindCGNAT,
 		ChunkTempDir:  filepath.Join(n.cfg.StorageDir, "tmp"),
+		StorageDir:    n.cfg.StorageDir,
 	}, n.signaling, n.tracker)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create transport manager: %w", err)
@@ -201,7 +219,14 @@ func (n *Node) Start(ctx context.Context) error {
 	}
 	n.natReport = report
 
-	// 2. Connect to signaling hub (if URL provided)
+	// 2. Always initialize WebRTC P2P Transport Manager before dialing signaling
+	// so any TURN servers returned during MsgRegisterAck can be wired immediately.
+	tm, err := n.ensureTransportLocked()
+	if err != nil {
+		return err
+	}
+
+	// 3. Connect to signaling hub (if URL provided)
 	// Release n.mu around dialing because NewClientAsyncWithKey invokes the
 	// handler synchronously on MsgRegisterAck, and handleSignalingEnvelope acquires n.mu.RLock().
 	var sigErr error
@@ -227,17 +252,26 @@ func (n *Node) Start(ctx context.Context) error {
 		}
 		if sigClient != nil {
 			n.signaling = sigClient
+			if tm != nil {
+				tm.SetSignalingClient(sigClient)
+				if sigTURNs := sigClient.TURNServers(); len(sigTURNs) > 0 {
+					turns := make([]transport.TURNServerConfig, 0, len(sigTURNs))
+					for _, ts := range sigTURNs {
+						turns = append(turns, transport.TURNServerConfig{
+							URL:        ts.URL,
+							Username:   ts.Username,
+							Credential: ts.Credential,
+						})
+					}
+					tm.SetDynamicTURNServers(turns)
+				}
+			}
 		}
 		if err != nil {
 			// Invariant CP-1: Signaling failure must not prevent transport/local initialization;
 			// capture warning/error to return after transport setup.
 			sigErr = fmt.Errorf("failed to connect to signaling hub: %w", err)
 		}
-	}
-
-	// 3. Always initialize WebRTC P2P Transport Manager even if signaling failed
-	if _, err := n.ensureTransportLocked(); err != nil {
-		return err
 	}
 
 	n.started = true
@@ -374,6 +408,16 @@ func (n *Node) bindIncomingPeerConnection(pc *transport.PeerConnection) {
 	})
 
 	pc.SetOnChunkRequest(func(chunkID string) {
+		n.mu.RLock()
+		allowPublic := n.cfg.AllowPublicBlobFetch
+		_, inAllowlist := n.blobFetchAllowed[peerID]
+		_, wildcard := n.blobFetchAllowed["*"]
+		n.mu.RUnlock()
+		if !allowPublic && !inAllowlist && !wildcard {
+			_ = pc.SendChunkError(chunkID, "blob fetch not authorized")
+			return
+		}
+
 		stat, err := n.store.Stat(chunkID)
 		if err != nil {
 			_ = pc.SendChunkError(chunkID, err.Error())
@@ -391,31 +435,55 @@ func (n *Node) bindIncomingPeerConnection(pc *transport.PeerConnection) {
 		_ = pc.SendChunk(ctx, chunkID, rc, stat.Size)
 	})
 
-	pc.SetOnChunkFileReceived(func(chunkID string, filePath string, size int64) {
-		defer os.Remove(filePath)
-
-		n.mu.Lock()
-		disabled := n.cfg.DisableUnsolicitedChunks && !n.cfg.AllowUnsolicitedChunks
+	pc.SetOnUnsolicitedChunkStart(func(chunkID string, totalSize uint64) error {
+		n.mu.RLock()
+		allowed := n.cfg.AllowUnsolicitedChunks
 		capBytes := n.cfg.MaxUnsolicitedChunkBytesPerPeer
 		if capBytes <= 0 {
 			capBytes = DefaultMaxUnsolicitedChunkBytesPerPeer
 		}
 		used := n.unsolicitedBytes[peerID]
-		if disabled || used+size > capBytes {
+		n.mu.RUnlock()
+		if !allowed || used+int64(totalSize) > capBytes {
+			return errors.New("unsolicited chunk rejected")
+		}
+		return nil
+	})
+
+	pc.SetOnChunkFileReceived(func(chunkID string, filePath string, size int64) {
+		defer os.Remove(filePath)
+
+		alreadyHas := n.store.Has(chunkID)
+		n.mu.Lock()
+		allowed := n.cfg.AllowUnsolicitedChunks
+		capBytes := n.cfg.MaxUnsolicitedChunkBytesPerPeer
+		if capBytes <= 0 {
+			capBytes = DefaultMaxUnsolicitedChunkBytesPerPeer
+		}
+		used := n.unsolicitedBytes[peerID]
+		if !allowed || (!alreadyHas && used+size > capBytes) {
 			n.mu.Unlock()
 			_ = pc.SendChunkError(chunkID, "unsolicited chunk rejected")
 			return
 		}
-		n.unsolicitedBytes[peerID] = used + size
+		reserved := false
+		if !alreadyHas {
+			n.unsolicitedBytes[peerID] = used + size
+			reserved = true
+		}
 		n.mu.Unlock()
 
 		f, err := os.Open(filePath)
 		if err != nil {
-			n.mu.Lock()
-			if n.unsolicitedBytes[peerID] >= size {
-				n.unsolicitedBytes[peerID] -= size
+			if reserved {
+				n.mu.Lock()
+				if n.unsolicitedBytes[peerID] >= size {
+					n.unsolicitedBytes[peerID] -= size
+				} else {
+					n.unsolicitedBytes[peerID] = 0
+				}
+				n.mu.Unlock()
 			}
-			n.mu.Unlock()
 			_ = pc.SendChunkError(chunkID, err.Error())
 			return
 		}
@@ -424,13 +492,25 @@ func (n *Node) bindIncomingPeerConnection(pc *transport.PeerConnection) {
 		_, putErr := n.store.Put(chunkID, f)
 		_ = f.Close()
 		if putErr != nil {
-			n.mu.Lock()
-			if n.unsolicitedBytes[peerID] >= size {
-				n.unsolicitedBytes[peerID] -= size
+			if reserved {
+				n.mu.Lock()
+				if n.unsolicitedBytes[peerID] >= size {
+					n.unsolicitedBytes[peerID] -= size
+				} else {
+					n.unsolicitedBytes[peerID] = 0
+				}
+				n.mu.Unlock()
 			}
-			n.mu.Unlock()
 			_ = pc.SendChunkError(chunkID, putErr.Error())
 			return
+		}
+
+		if reserved {
+			normKey := strings.ToLower(chunkID)
+			n.mu.Lock()
+			n.unsolicitedOwners[normKey] = peerID
+			n.unsolicitedSizes[normKey] = size
+			n.mu.Unlock()
 		}
 
 		// Send DataMsgChunkAck (0x13) strictly after blobstore.Put commits
@@ -799,7 +879,24 @@ func (n *Node) HasBlob(id string) bool {
 
 // DeleteBlob removes a blob from the local substrate store.
 func (n *Node) DeleteBlob(id string) error {
-	return n.store.Delete(id)
+	err := n.store.Delete(id)
+	if err != nil {
+		return err
+	}
+	normKey := strings.ToLower(id)
+	n.mu.Lock()
+	if owner, ok := n.unsolicitedOwners[normKey]; ok {
+		sz := n.unsolicitedSizes[normKey]
+		delete(n.unsolicitedOwners, normKey)
+		delete(n.unsolicitedSizes, normKey)
+		if n.unsolicitedBytes[owner] >= sz {
+			n.unsolicitedBytes[owner] -= sz
+		} else {
+			n.unsolicitedBytes[owner] = 0
+		}
+	}
+	n.mu.Unlock()
+	return nil
 }
 
 // StatBlob retrieves metadata for a local blob.
@@ -851,7 +948,9 @@ func (n *Node) FleetStats() instrumentation.FleetNATStats {
 	return n.tracker.AggregateFleetStats()
 }
 
-// Event callbacks for higher objectives (O2, O3, O4, O5)
+// Event callbacks for higher objectives (O2, O3, O4, O5).
+
+// SetOnChunkReceived registers a callback invoked when a chunk is received from a peer.
 func (n *Node) SetOnChunkReceived(fn func(peerID, chunkID string, size int64)) {
 	n.mu.Lock()
 	n.onChunkRecv = fn
@@ -894,19 +993,24 @@ func (n *Node) GetFleetNodes(ctx context.Context) ([]string, error) {
 	sig := n.signaling
 	n.mu.RUnlock()
 
-	if sig != nil {
-		nodes, err := sig.QueryPeers(ctx)
-		if err == nil && nodes != nil {
-			n.mu.Lock()
-			fresh := make(map[string]bool, len(nodes))
-			for _, id := range nodes {
-				if id != n.cfg.NodeID {
-					fresh[id] = true
-				}
+	if sig == nil {
+		return nil, errors.New("signaling not connected")
+	}
+
+	nodes, err := sig.QueryPeers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if nodes != nil {
+		n.mu.Lock()
+		fresh := make(map[string]bool, len(nodes))
+		for _, id := range nodes {
+			if id != n.cfg.NodeID {
+				fresh[id] = true
 			}
-			n.fleetNodes = fresh
-			n.mu.Unlock()
 		}
+		n.fleetNodes = fresh
+		n.mu.Unlock()
 	}
 
 	n.mu.RLock()
@@ -978,49 +1082,95 @@ func (n *Node) SetRemoteShellConfig(enabled bool, allowlist []string) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.cfg.EnableRemoteShell = enabled
-	n.cfg.ShellAllowlist = allowlist
-	n.shellAllowedPeers = make(map[string]struct{})
+	cleaned := make([]string, 0, len(allowlist))
+	allowedMap := make(map[string]struct{}, len(allowlist))
 	for _, p := range allowlist {
-		n.shellAllowedPeers[p] = struct{}{}
+		p = strings.TrimSpace(p)
+		if p != "" {
+			cleaned = append(cleaned, p)
+			allowedMap[p] = struct{}{}
+		}
 	}
+	n.cfg.ShellAllowlist = cleaned
+	n.shellAllowedPeers = allowedMap
 }
 
 // ReconnectSignaling closes the current signaling client (if any) and connects to newURL.
 func (n *Node) ReconnectSignaling(ctx context.Context, newURL string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	n.mu.Lock()
-	defer n.mu.Unlock()
-
 	if n.closed {
+		n.mu.Unlock()
 		return errors.New("node is closed")
 	}
 
-	if n.signaling != nil {
-		_ = n.signaling.Close()
-		n.signaling = nil
-	}
+	oldSig := n.signaling
+	n.signaling = nil
+	n.fleetNodes = make(map[string]bool)
 
 	n.cfg.SignalingURL = newURL
 	tm, err := n.ensureTransportLocked()
 	if err != nil {
+		n.mu.Unlock()
+		if oldSig != nil {
+			_ = oldSig.Close()
+		}
 		return err
 	}
 	n.started = true
 
 	if newURL == "" {
+		n.mu.Unlock()
+		if oldSig != nil {
+			_ = oldSig.Close()
+		}
 		tm.SetSignalingClient(nil)
 		return nil
 	}
 
-	// Release n.mu around dialing because NewClientWithKey invokes the handler
-	// synchronously on MsgRegisterAck, and handleSignalingEnvelope acquires n.mu.RLock().
 	nodeID := n.cfg.NodeID
 	privKey := n.privKey
 	authToken := n.cfg.AuthToken
 	n.mu.Unlock()
 
-	sigClient, err := signaling.NewClientWithKey(newURL, nodeID, privKey, n.handleSignalingEnvelope, authToken)
+	if oldSig != nil {
+		_ = oldSig.Close()
+	}
+
+	if err := ctx.Err(); err != nil {
+		tm.SetSignalingClient(nil)
+		return err
+	}
+
+	type dialRes struct {
+		client *signaling.Client
+		err    error
+	}
+	resCh := make(chan dialRes, 1)
+	go func() {
+		c, dialErr := signaling.NewClientAsyncWithKey(newURL, nodeID, privKey, n.handleSignalingEnvelope, authToken)
+		resCh <- dialRes{client: c, err: dialErr}
+	}()
+
+	var sigClient *signaling.Client
+	select {
+	case <-ctx.Done():
+		go func() {
+			if res := <-resCh; res.client != nil {
+				_ = res.client.Close()
+			}
+		}()
+		tm.SetSignalingClient(nil)
+		return ctx.Err()
+	case res := <-resCh:
+		sigClient = res.client
+		err = res.err
+	}
 
 	n.mu.Lock()
+	defer n.mu.Unlock()
 	if n.closed {
 		if sigClient != nil {
 			_ = sigClient.Close()
@@ -1042,6 +1192,17 @@ func (n *Node) ReconnectSignaling(ctx context.Context, newURL string) error {
 	n.signaling = sigClient
 	if n.transport != nil {
 		n.transport.SetSignalingClient(sigClient)
+		if sigTURNs := sigClient.TURNServers(); len(sigTURNs) > 0 {
+			turns := make([]transport.TURNServerConfig, 0, len(sigTURNs))
+			for _, ts := range sigTURNs {
+				turns = append(turns, transport.TURNServerConfig{
+					URL:        ts.URL,
+					Username:   ts.Username,
+					Credential: ts.Credential,
+				})
+			}
+			n.transport.SetDynamicTURNServers(turns)
+		}
 	}
 	return nil
 }
@@ -1115,4 +1276,3 @@ func loadOrCreateIdentityKey(keyPath string) (ed25519.PrivateKey, error) {
 	}
 	return priv, nil
 }
-

@@ -1,4 +1,5 @@
 // language: Go, file: pkg/remoteshell/executor.go, runtime: Go 1.22+, target: Windows/Linux/macOS
+
 package remoteshell
 
 import (
@@ -26,7 +27,7 @@ func newCappedBuffer(limit int) *cappedBuffer {
 }
 
 func (b *cappedBuffer) String() string {
-	return b.Buffer.StringWithNotice("\n[output truncated]")
+	return b.StringWithNotice("\n[output truncated]")
 }
 
 // Executor defines interface for executing shell commands locally.
@@ -97,8 +98,7 @@ func (e *SystemExecutor) Execute(ctx context.Context, req ShellRequest) ShellRes
 	}
 
 	if runErr != nil {
-		var exitErr *exec.ExitError
-		if errors.As(runErr, &exitErr) {
+		if exitErr, ok := errors.AsType[*exec.ExitError](runErr); ok {
 			resp.ExitCode = exitErr.ExitCode()
 		} else {
 			resp.ExitCode = -1

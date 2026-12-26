@@ -18,9 +18,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/unicompute/obj1/pkg/node"
 	"github.com/unicompute/obj1/pkg/codeexec"
 	"github.com/unicompute/obj1/pkg/gpu"
+	"github.com/unicompute/obj1/pkg/node"
 	"github.com/unicompute/obj1/pkg/remoteshell"
 	"github.com/unicompute/obj1/pkg/transport"
 )
@@ -35,6 +35,8 @@ func main() {
 	enableRemoteShell := flag.Bool("enable-remote-shell", false, "Enable remote shell execution on this node (requires allowlist)")
 	shellAllowlist := flag.String("shell-allowlist", "", "Comma-separated peer IDs allowed to execute remote shell commands")
 	allowUnsolicitedChunks := flag.Bool("allow-unsolicited-chunks", false, "Allow peers to push unsolicited chunks to local storage (capped at 64 MiB/peer)")
+	allowBlobFetch := flag.Bool("allow-blob-fetch", true, "Allow connected peers to fetch blobs from this node")
+	blobAllowlist := flag.String("blob-allowlist", "", "Comma-separated peer IDs allowed to fetch blobs when -allow-blob-fetch is false")
 	stunServer := flag.String("stun", "stun.l.google.com:19302", "STUN server address (comma-separated for multiple)")
 	stunServer6 := flag.String("stun6", "", "IPv6 STUN server address (comma-separated for multiple)")
 	turnServer := flag.String("turn", "", "TURN server address (e.g., turn:relay.example.com:3478, comma-separated for multiple)")
@@ -60,7 +62,7 @@ func main() {
 
 	var shellList []string
 	if *shellAllowlist != "" {
-		for _, s := range strings.Split(*shellAllowlist, ",") {
+		for s := range strings.SplitSeq(*shellAllowlist, ",") {
 			s = strings.TrimSpace(s)
 			if s != "" {
 				shellList = append(shellList, s)
@@ -82,7 +84,7 @@ func main() {
 
 	var stunListV4 []string
 	if *stunServer != "" {
-		for _, s := range strings.Split(*stunServer, ",") {
+		for s := range strings.SplitSeq(*stunServer, ",") {
 			s = strings.TrimSpace(s)
 			if s != "" {
 				stunListV4 = append(stunListV4, s)
@@ -92,7 +94,7 @@ func main() {
 
 	var stunListV6 []string
 	if *stunServer6 != "" {
-		for _, s := range strings.Split(*stunServer6, ",") {
+		for s := range strings.SplitSeq(*stunServer6, ",") {
 			s = strings.TrimSpace(s)
 			if s != "" {
 				stunListV6 = append(stunListV6, s)
@@ -102,7 +104,7 @@ func main() {
 
 	var turnConfigs []transport.TURNServerConfig
 	if *turnServer != "" {
-		for _, s := range strings.Split(*turnServer, ",") {
+		for s := range strings.SplitSeq(*turnServer, ",") {
 			s = strings.TrimSpace(s)
 			if s != "" {
 				turnConfigs = append(turnConfigs, transport.TURNServerConfig{
@@ -132,6 +134,15 @@ func main() {
 	}
 	fmt.Println("===================================================================")
 
+	var blobAllow []string
+	if *blobAllowlist != "" {
+		for s := range strings.SplitSeq(*blobAllowlist, ",") {
+			if s = strings.TrimSpace(s); s != "" {
+				blobAllow = append(blobAllow, s)
+			}
+		}
+	}
+
 	quotaBytes := *quotaGB * 1024 * 1024 * 1024
 	n, err := node.NewNode(node.NodeConfig{
 		NodeID:                          *nodeID,
@@ -146,15 +157,16 @@ func main() {
 		EnableRemoteShell:               *enableRemoteShell,
 		ShellAllowlist:                  shellList,
 		AllowUnsolicitedChunks:          *allowUnsolicitedChunks,
-		DisableUnsolicitedChunks:        !*allowUnsolicitedChunks,
 		MaxUnsolicitedChunkBytesPerPeer: node.DefaultMaxUnsolicitedChunkBytesPerPeer,
+		AllowPublicBlobFetch:            *allowBlobFetch,
+		BlobFetchAllowlist:              blobAllow,
 	})
 	if err != nil {
 		log.Fatalf("[FATAL] Failed to initialize node: %v\n", err)
 	}
 	if *enableCodeExecution {
 		var allowedPeers []string
-		for _, peerID := range strings.Split(*codeAllowlist, ",") {
+		for peerID := range strings.SplitSeq(*codeAllowlist, ",") {
 			if peerID = strings.TrimSpace(peerID); peerID != "" {
 				allowedPeers = append(allowedPeers, peerID)
 			}
@@ -235,13 +247,13 @@ func main() {
 
 	n.SetOnStreamMessage(func(peerID string, data []byte) {
 		msgStr := string(data)
-		if strings.HasPrefix(msgStr, "__PING__:") {
-			ts := strings.TrimPrefix(msgStr, "__PING__:")
+		if after, ok := strings.CutPrefix(msgStr, "__PING__:"); ok {
+			ts := after
 			_ = n.SendStream(peerID, []byte("__PONG__:"+ts))
 			return
 		}
-		if strings.HasPrefix(msgStr, "__PONG__:") {
-			tsStr := strings.TrimPrefix(msgStr, "__PONG__:")
+		if after, ok := strings.CutPrefix(msgStr, "__PONG__:"); ok {
+			tsStr := after
 			parts := strings.Split(tsStr, ":")
 			if len(parts) > 0 {
 				if tsNano, err := strconv.ParseInt(parts[0], 10, 64); err == nil {
@@ -361,7 +373,7 @@ func main() {
 				fmt.Printf(" Local Node ID:  %s\n", *nodeID)
 				fmt.Printf(" Signaling URL:  %s\n", *signalingURL)
 				fmt.Println("-----------------------------------------------------------------")
-				
+
 				fmt.Printf(" Available Fleet Nodes (%d online):\n", len(fleetList))
 				if len(fleetList) == 0 {
 					fmt.Println("   (No other nodes currently registered with coordinator)")
@@ -412,7 +424,7 @@ func main() {
 				peerID := parts[1]
 				nowNano := fmt.Sprintf("%d", time.Now().UnixNano())
 				pingID := uuid.New().String()[:8]
-				if err := n.SendStream(peerID, []byte(fmt.Sprintf("__PING__:%s:%s", nowNano, pingID))); err != nil {
+				if err := n.SendStream(peerID, fmt.Appendf(nil, "__PING__:%s:%s", nowNano, pingID)); err != nil {
 					fmt.Printf("Ping failed: %v (are you connected? type 'connect %s')\n", err, peerID)
 				} else {
 					fmt.Printf("Ping sent to %s...\n", peerID)
@@ -742,18 +754,26 @@ func main() {
 				} else {
 					fmt.Println(" Status: Failed")
 				}
-				if resp.Error != "" { fmt.Printf(" Error: %s\n", resp.Error) }
+				if resp.Error != "" {
+					fmt.Printf(" Error: %s\n", resp.Error)
+				}
 				if resp.Stdout != "" {
 					fmt.Println(" --- STDOUT ---")
 					fmt.Print(resp.Stdout)
-					if !strings.HasSuffix(resp.Stdout, "\n") { fmt.Println() }
+					if !strings.HasSuffix(resp.Stdout, "\n") {
+						fmt.Println()
+					}
 				}
 				if resp.Stderr != "" {
 					fmt.Println(" --- STDERR ---")
 					fmt.Print(resp.Stderr)
-					if !strings.HasSuffix(resp.Stderr, "\n") { fmt.Println() }
+					if !strings.HasSuffix(resp.Stderr, "\n") {
+						fmt.Println()
+					}
 				}
-				if resp.OutputTruncated { fmt.Println(" [!] Output was truncated by the worker's output limit.") }
+				if resp.OutputTruncated {
+					fmt.Println(" [!] Output was truncated by the worker's output limit.")
+				}
 				fmt.Printf(" Exit code: %d | Worker execution: %d ms | Round trip: %d ms\n", resp.ExitCode, resp.DurationMs, time.Since(jobStart).Milliseconds())
 				fmt.Println("=================================================================")
 			case "gpu":
@@ -813,11 +833,8 @@ func main() {
 					fmt.Printf("\n[SUCCESS] Kernel successfully translated to portable HIP C++ (%d replacements made).\n", res.ReplacementsMade)
 					fmt.Println("--- Translated Code Preview ---")
 					lines := strings.Split(res.TranslatedSource, "\n")
-					limit := 15
-					if len(lines) < limit {
-						limit = len(lines)
-					}
-					for i := 0; i < limit; i++ {
+					limit := min(len(lines), 15)
+					for i := range limit {
 						fmt.Println(lines[i])
 					}
 					if len(lines) > limit {
@@ -853,7 +870,7 @@ func main() {
 						TaskType:     "training",
 						TotalBatches: totalBatches,
 					},
-					SourceCode: string(srcBytes),
+					SourceCode:     string(srcBytes),
 					TimeoutSeconds: 60,
 				}
 				if lang == "onnx" {
@@ -901,6 +918,9 @@ func main() {
 			}
 			fmt.Print("> ")
 		}
+		if err := scanner.Err(); err != nil {
+			log.Printf("[WARN] Console input error: %v", err)
+		}
 	}()
 
 	<-sigCh
@@ -938,4 +958,3 @@ func handleGetBlob(n *node.Node, blobID string, destFile string) {
 		}
 	}
 }
-

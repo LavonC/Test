@@ -1,3 +1,4 @@
+// Package transport manages DTLS 1.2 WebRTC peer connections, data channels, and chunk streaming.
 package transport
 
 import (
@@ -20,9 +21,11 @@ import (
 )
 
 var (
-	ErrConnectionClosed = errors.New("peer connection closed")
-	ErrTimeout          = errors.New("connection timeout")
-	ErrChannelNotReady  = errors.New("data channel not ready")
+	ErrConnectionClosed     = errors.New("peer connection closed")
+	ErrTimeout              = errors.New("connection timeout")
+	ErrChannelNotReady      = errors.New("data channel not ready")
+	ErrChunkFetchInProgress = errors.New("chunk fetch already in progress")
+	ErrMessageTooLarge      = errors.New("stream message exceeds 60 KiB SCTP limit")
 )
 
 const (
@@ -41,6 +44,7 @@ type Config struct {
 	PrivateKey    ed25519.PrivateKey
 	IsBehindCGNAT bool
 	ChunkTempDir  string
+	StorageDir    string
 	EnableLogging bool
 }
 
@@ -79,15 +83,17 @@ type PeerConnection struct {
 	isLocalOffer bool
 
 	// ICE restart debouncing
-	restartMu  sync.Mutex
-	restarting bool
+	restartMu    sync.Mutex
+	restarting   bool
+	restartTimer *time.Timer
 
 	// Event callbacks
-	OnChunkReceived     func(chunkID string, data []byte)
-	OnChunkFileReceived func(chunkID string, filePath string, size int64)
-	OnStreamMessage     func(msg []byte)
-	OnChunkRequest      func(chunkID string)
-	OnStateChange       func(state webrtc.PeerConnectionState)
+	OnChunkReceived         func(chunkID string, data []byte)
+	OnChunkFileReceived     func(chunkID string, filePath string, size int64)
+	OnUnsolicitedChunkStart func(chunkID string, totalSize uint64) error
+	OnStreamMessage         func(msg []byte)
+	OnChunkRequest          func(chunkID string)
+	OnStateChange           func(state webrtc.PeerConnectionState)
 
 	onInternalStateChange func(state webrtc.PeerConnectionState)
 
@@ -166,10 +172,37 @@ func (c *PeerConnection) getSupersededBy() *PeerConnection {
 	return c.supersededBy
 }
 
-func (c *PeerConnection) isConnected() bool {
+func (c *PeerConnection) isHealthyAndOpen() bool {
 	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.connected
+	connected := c.connected
+	closed := c.closed
+	streamDC := c.StreamDC
+	chunkDC := c.ChunkDC
+	pc := c.PC
+	c.mu.RUnlock()
+	if closed || !connected || pc == nil {
+		return false
+	}
+	if pc.ConnectionState() != webrtc.PeerConnectionStateConnected {
+		return false
+	}
+	if streamDC == nil || streamDC.ReadyState() != webrtc.DataChannelStateOpen {
+		return false
+	}
+	if chunkDC == nil || chunkDC.ReadyState() != webrtc.DataChannelStateOpen {
+		return false
+	}
+	return true
+}
+
+func (c *PeerConnection) clearRestarting() {
+	c.restartMu.Lock()
+	c.restarting = false
+	if c.restartTimer != nil {
+		c.restartTimer.Stop()
+		c.restartTimer = nil
+	}
+	c.restartMu.Unlock()
 }
 
 func (c *PeerConnection) setLocalOffer(v bool) {
@@ -313,6 +346,13 @@ func (c *PeerConnection) SetOnChunkReceived(fn func(chunkID string, data []byte)
 func (c *PeerConnection) SetOnChunkFileReceived(fn func(chunkID string, filePath string, size int64)) {
 	c.mu.Lock()
 	c.OnChunkFileReceived = fn
+	c.mu.Unlock()
+}
+
+// SetOnUnsolicitedChunkStart safely sets the pre-allocation gate for unsolicited incoming chunks.
+func (c *PeerConnection) SetOnUnsolicitedChunkStart(fn func(chunkID string, totalSize uint64) error) {
+	c.mu.Lock()
+	c.OnUnsolicitedChunkStart = fn
 	c.mu.Unlock()
 }
 
@@ -487,7 +527,8 @@ func (c *PeerConnection) startKeepAlive() {
 func (c *PeerConnection) bindDataChannel(dc *webrtc.DataChannel) {
 	label := dc.Label()
 	dc.OnOpen(func() {
-		if label == "stream" {
+		switch label {
+		case "stream":
 			c.mu.Lock()
 			c.StreamDC = dc
 			c.mu.Unlock()
@@ -496,7 +537,7 @@ func (c *PeerConnection) bindDataChannel(dc *webrtc.DataChannel) {
 			default:
 				close(c.streamReady)
 			}
-		} else if label == "chunk" {
+		case "chunk":
 			c.mu.Lock()
 			c.ChunkDC = dc
 			c.mu.Unlock()
@@ -509,12 +550,9 @@ func (c *PeerConnection) bindDataChannel(dc *webrtc.DataChannel) {
 	})
 
 	dc.OnClose(func() {
-		c.mu.Lock()
-		internalHandler := c.onInternalStateChange
-		c.mu.Unlock()
-		if internalHandler != nil {
-			internalHandler(webrtc.PeerConnectionStateClosed)
-		}
+		go func() {
+			_ = c.Close()
+		}()
 	})
 
 	dc.OnMessage(func(msg webrtc.DataChannelMessage) {
@@ -546,7 +584,7 @@ var ErrSessionSuperseded = errors.New("session superseded by glare tie-breaker")
 
 func (c *PeerConnection) enqueueChunkRequest(reqID string) {
 	c.chunkReqOnce.Do(func() {
-		for i := 0; i < MaxConcurrentChunkReqs; i++ {
+		for range MaxConcurrentChunkReqs {
 			go c.chunkRequestWorker()
 		}
 	})
@@ -637,27 +675,63 @@ func (c *PeerConnection) handleChunkMessage(data []byte) {
 				}()
 				return
 			}
-			tmpFile, err := c.createTempChunkFile()
-			if err != nil {
-				c.inFlightMu.Unlock()
-				go func() {
-					_ = c.SendChunkError(chunkID, fmt.Sprintf("failed to allocate chunk temp file: %v", err))
-				}()
-				return
+			c.inFlightMu.Unlock()
+
+			c.mu.RLock()
+			onStart := c.OnUnsolicitedChunkStart
+			c.mu.RUnlock()
+			if onStart != nil {
+				if err := onStart(chunkID, totalSize); err != nil {
+					msg := err.Error()
+					go func() {
+						_ = c.SendChunkError(chunkID, msg)
+					}()
+					return
+				}
 			}
-			inflight = &inFlightChunk{
-				chunkID:      chunkID,
-				totalSize:    totalSize,
-				tmpFile:      tmpFile,
-				tmpPath:      tmpFile.Name(),
-				doneCh:       make(chan string, 1),
-				errCh:        make(chan error, 1),
-				createdAt:    now,
-				lastActivity: now,
+
+			c.inFlightMu.Lock()
+			// Re-check state after releasing inFlightMu for onStart
+			if existing, exists := c.inFlight[chunkID]; exists {
+				inflight = existing
+				ok = true
+			} else {
+				if len(c.inFlight) >= MaxInFlightChunksPerPeer {
+					c.inFlightMu.Unlock()
+					go func() {
+						_ = c.SendChunkError(chunkID, "in-flight chunk count capacity exceeded")
+					}()
+					return
+				}
+				if totalSize > MaxInFlightBytesPerPeer-c.totalInFlightBytes {
+					c.inFlightMu.Unlock()
+					go func() {
+						_ = c.SendChunkError(chunkID, "in-flight byte capacity exceeded")
+					}()
+					return
+				}
+				tmpFile, err := c.createTempChunkFile()
+				if err != nil {
+					c.inFlightMu.Unlock()
+					go func() {
+						_ = c.SendChunkError(chunkID, fmt.Sprintf("failed to allocate chunk temp file: %v", err))
+					}()
+					return
+				}
+				inflight = &inFlightChunk{
+					chunkID:      chunkID,
+					totalSize:    totalSize,
+					tmpFile:      tmpFile,
+					tmpPath:      tmpFile.Name(),
+					doneCh:       make(chan string, 1),
+					errCh:        make(chan error, 1),
+					createdAt:    now,
+					lastActivity: now,
+				}
+				c.inFlight[chunkID] = inflight
+				c.totalInFlightBytes += totalSize
+				justCreated = true
 			}
-			c.inFlight[chunkID] = inflight
-			c.totalInFlightBytes += totalSize
-			justCreated = true
 		} else if inflight.tmpFile == nil {
 			if flags&protocol.FlagStart == 0 {
 				c.inFlightMu.Unlock()
@@ -761,6 +835,12 @@ func (c *PeerConnection) handleChunkMessage(data []byte) {
 
 		if payloadLen > 0 {
 			if _, err := inflight.tmpFile.Write(payload); err != nil {
+				if inflight.hasWaiter {
+					select {
+					case inflight.errCh <- fmt.Errorf("disk write error: %w", err):
+					default:
+					}
+				}
 				c.deleteInFlightLocked(chunkID, true)
 				c.inFlightMu.Unlock()
 				go func() {
@@ -917,6 +997,14 @@ func (c *PeerConnection) SendChunk(ctx context.Context, chunkID string, r io.Rea
 	}()
 
 	headerLen := protocol.ChunkHeaderFixedSize + len(idBytes)
+	sentStart := false
+	errFromAck := false
+	var retErr error
+	defer func() {
+		if retErr != nil && sentStart && !errFromAck {
+			_ = c.SendChunkError(chunkID, retErr.Error())
+		}
+	}()
 
 	// Handle 0-byte chunk transfer
 	if totalSize == 0 {
@@ -929,12 +1017,15 @@ func (c *PeerConnection) SendChunk(ctx context.Context, chunkID string, r io.Rea
 		copy(frame[protocol.ChunkHeaderFixedSize:], idBytes)
 
 		if err := dc.Send(frame); err != nil {
-			return fmt.Errorf("failed to send chunk frame: %w", err)
+			retErr = fmt.Errorf("failed to send chunk frame: %w", err)
+			return retErr
 		}
+		sentStart = true
 		if c.tracker != nil {
 			c.tracker.RecordDataTransfer(c.RemotePeerID, int64(len(frame)), 0)
 		}
 	} else {
+		r = io.LimitReader(r, totalSize)
 		// Frame payload size: 60 KiB to stay safely within SCTP frame limits
 		framePayloadSize := 60 * 1024
 		buf := make([]byte, framePayloadSize)
@@ -943,17 +1034,21 @@ func (c *PeerConnection) SendChunk(ctx context.Context, chunkID string, r io.Rea
 		for {
 			select {
 			case err := <-ackCh:
-				return err
+				errFromAck = true
+				retErr = err
+				return retErr
 			case <-c.stopKeep:
-				return ErrConnectionClosed
+				retErr = ErrConnectionClosed
+				return retErr
 			case <-ctx.Done():
-				return ctx.Err()
+				retErr = ctx.Err()
+				return retErr
 			default:
 			}
 
 			nr, readErr := r.Read(buf)
 			if nr > 0 {
-				var flags byte = protocol.FlagData
+				flags := protocol.FlagData
 				if offset == 0 {
 					flags |= protocol.FlagStart
 				}
@@ -974,24 +1069,31 @@ func (c *PeerConnection) SendChunk(ctx context.Context, chunkID string, r io.Rea
 				for dc.BufferedAmount() > 4*1024*1024 {
 					select {
 					case err := <-ackCh:
-						return err
+						errFromAck = true
+						retErr = err
+						return retErr
 					case <-c.stopKeep:
-						return ErrConnectionClosed
+						retErr = ErrConnectionClosed
+						return retErr
 					case <-ctx.Done():
-						return ctx.Err()
+						retErr = ctx.Err()
+						return retErr
 					case <-time.After(5 * time.Millisecond):
 					}
 					c.mu.RLock()
 					closed := c.closed
 					c.mu.RUnlock()
 					if closed {
-						return ErrConnectionClosed
+						retErr = ErrConnectionClosed
+						return retErr
 					}
 				}
 
 				if err := dc.Send(frame); err != nil {
-					return fmt.Errorf("failed to send chunk frame: %w", err)
+					retErr = fmt.Errorf("failed to send chunk frame: %w", err)
+					return retErr
 				}
+				sentStart = true
 
 				if c.tracker != nil {
 					c.tracker.RecordDataTransfer(c.RemotePeerID, int64(len(frame)), 0)
@@ -1002,23 +1104,29 @@ func (c *PeerConnection) SendChunk(ctx context.Context, chunkID string, r io.Rea
 
 			if readErr == io.EOF {
 				if offset < uint64(totalSize) {
-					return io.ErrUnexpectedEOF
+					retErr = io.ErrUnexpectedEOF
+					return retErr
 				}
 				break
 			}
 			if readErr != nil {
-				return readErr
+				retErr = readErr
+				return retErr
 			}
 		}
 	}
 
 	select {
 	case err := <-ackCh:
-		return err
+		errFromAck = true
+		retErr = err
+		return retErr
 	case <-c.stopKeep:
-		return ErrConnectionClosed
+		retErr = ErrConnectionClosed
+		return retErr
 	case <-ctx.Done():
-		return ctx.Err()
+		retErr = ctx.Err()
+		return retErr
 	}
 }
 
@@ -1123,6 +1231,10 @@ func (c *PeerConnection) FetchChunkToFile(ctx context.Context, chunkID string, t
 		c.inFlight[chunkID] = inflight
 		c.totalInFlightBytes += uint64(totalSize)
 	} else {
+		if inflight.hasWaiter {
+			c.inFlightMu.Unlock()
+			return "", ErrChunkFetchInProgress
+		}
 		inflight.hasWaiter = true
 		inflight.lastActivity = now
 	}
@@ -1202,6 +1314,10 @@ func (c *PeerConnection) ReceiveChunk(ctx context.Context, chunkID string, total
 		c.inFlight[chunkID] = inflight
 		c.totalInFlightBytes += uint64(totalSize)
 	} else {
+		if inflight.hasWaiter {
+			c.inFlightMu.Unlock()
+			return nil, ErrChunkFetchInProgress
+		}
 		inflight.hasWaiter = true
 		inflight.lastActivity = now
 	}
@@ -1236,6 +1352,9 @@ func (c *PeerConnection) ReceiveChunk(ctx context.Context, chunkID string, total
 
 // SendStreamMessage sends a low-latency message across the stream DataChannel.
 func (c *PeerConnection) SendStreamMessage(msg []byte) error {
+	if len(msg) > 60*1024 {
+		return ErrMessageTooLarge
+	}
 	c.mu.RLock()
 	dc := c.StreamDC
 	c.mu.RUnlock()
@@ -1295,9 +1414,8 @@ func (c *PeerConnection) WaitChannelsReady(ctx context.Context) error {
 // Close terminates the peer connection.
 func (c *PeerConnection) Close() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	if c.closed {
+		c.mu.Unlock()
 		return nil
 	}
 	c.closed = true
@@ -1308,15 +1426,22 @@ func (c *PeerConnection) Close() error {
 		close(c.stopKeep)
 	}
 
-	if c.StreamDC != nil {
-		_ = c.StreamDC.Close()
+	streamDC := c.StreamDC
+	chunkDC := c.ChunkDC
+	pc := c.PC
+	c.mu.Unlock()
+
+	c.clearRestarting()
+
+	if streamDC != nil {
+		_ = streamDC.Close()
 	}
-	if c.ChunkDC != nil {
-		_ = c.ChunkDC.Close()
+	if chunkDC != nil {
+		_ = chunkDC.Close()
 	}
 	c.cleanupInFlight(ErrConnectionClosed)
-	if c.PC != nil {
-		return c.PC.Close()
+	if pc != nil {
+		return pc.Close()
 	}
 	return nil
 }
