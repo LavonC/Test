@@ -55,3 +55,33 @@ func TestEmbeddedTURN_RESTCredentials(t *testing.T) {
 	}
 	_ = user
 }
+
+func TestEmbeddedTURN_Validation(t *testing.T) {
+	if _, err := NewEmbeddedTURN(TURNConfig{
+		PublicIP: "not-an-ip",
+		Port:     0,
+		Users:    map[string]string{"u": "p"},
+	}); err == nil {
+		t.Fatalf("expected invalid PublicIP to return error")
+	}
+
+	if _, err := NewEmbeddedTURN(TURNConfig{
+		PublicIP: "127.0.0.1",
+		Port:     0,
+		MinPort:  50000,
+		MaxPort:  49999,
+		Users:    map[string]string{"u": "p"},
+	}); err == nil {
+		t.Fatalf("expected MinPort > MaxPort to return error")
+	}
+
+	if _, err := NewEmbeddedTURN(TURNConfig{
+		PublicIP: "127.0.0.1",
+		Port:     0,
+		MinPort:  80,
+		MaxPort:  49252,
+		Users:    map[string]string{"u": "p"},
+	}); err == nil {
+		t.Fatalf("expected MinPort < 1024 to return error")
+	}
+}

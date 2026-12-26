@@ -24,7 +24,11 @@ import (
 	"github.com/unicompute/obj1/pkg/relay"
 )
 
-var ErrUnauthorized = errors.New("signaling unauthorized (HTTP 401)")
+var (
+	ErrUnauthorized         = errors.New("signaling unauthorized (HTTP 401)")
+	ErrRegistrationRejected = errors.New("signaling registration rejected")
+	ErrNotConnected         = errors.New("signaling client not connected")
+)
 
 var upgrader = websocket.Upgrader{
 	ReadBufferSize:  64 * 1024,
@@ -38,11 +42,7 @@ var upgrader = websocket.Upgrader{
 		if err != nil {
 			return false
 		}
-		if r.Host != "" && u.Host == r.Host {
-			return true
-		}
-		host := u.Hostname()
-		return host == "127.0.0.1" || host == "localhost" || host == "::1"
+		return r.Host != "" && strings.EqualFold(u.Host, r.Host)
 	},
 }
 
@@ -68,6 +68,7 @@ type Hub struct {
 	mu             sync.RWMutex
 	persistMu      sync.Mutex
 	clients        map[string]*clientConn
+	activeConns    map[*clientConn]struct{}
 	pinnedKeys     map[string]string // nodeID -> hex-encoded ed25519 public key (TOFU/pre-seeded)
 	pinnedKeysPath string
 	turnURL        string
@@ -152,6 +153,7 @@ func NewHubWithConfig(cfg HubConfig) (*Hub, error) {
 
 	h := &Hub{
 		clients:        make(map[string]*clientConn),
+		activeConns:    make(map[*clientConn]struct{}),
 		pinnedKeys:     pinned,
 		pinnedKeysPath: cfg.PinnedKeysPath,
 		turnURL:        strings.TrimSpace(cfg.TURNURL),
@@ -207,7 +209,10 @@ func NewHubWithConfig(cfg HubConfig) (*Hub, error) {
 	})
 
 	h.httpServer = &http.Server{
-		Handler: mux,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	go func() {
@@ -235,9 +240,13 @@ func (h *Hub) Close() error {
 		return nil
 	}
 	h.closed = true
+	for c := range h.activeConns {
+		_ = c.conn.Close()
+	}
 	for _, c := range h.clients {
 		_ = c.conn.Close()
 	}
+	h.activeConns = make(map[*clientConn]struct{})
 	h.clients = make(map[string]*clientConn)
 	h.mu.Unlock()
 
@@ -341,6 +350,14 @@ func (h *Hub) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	h.mu.RLock()
+	full := h.closed || len(h.activeConns) >= h.maxClients
+	h.mu.RUnlock()
+	if full {
+		http.Error(w, "Service Unavailable: hub client capacity exceeded", http.StatusServiceUnavailable)
+		return
+	}
+
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
@@ -362,6 +379,15 @@ func (h *Hub) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		challengeNonce: nonce,
 	}
 
+	h.mu.Lock()
+	if h.closed || len(h.activeConns) >= h.maxClients {
+		h.mu.Unlock()
+		_ = conn.Close()
+		return
+	}
+	h.activeConns[c] = struct{}{}
+	h.mu.Unlock()
+
 	chalPayload, _ := json.Marshal(protocol.ChallengePayload{Nonce: nonce})
 	chalEnv, _ := json.Marshal(protocol.Envelope{
 		Type:     protocol.MsgChallenge,
@@ -379,33 +405,32 @@ func (c *clientConn) readPump() {
 		c.doneOnce.Do(func() {
 			close(c.done)
 		})
+		c.hub.mu.Lock()
+		delete(c.hub.activeConns, c)
 		if c.nodeID != "" {
-			c.hub.mu.Lock()
-			delete(c.hub.clients, c.nodeID)
-			// Broadcast peer left notification to all remaining nodes
-			leftPayload, _ := json.Marshal(protocol.PeerEventPayload{NodeID: c.nodeID})
-			leftEnv, _ := json.Marshal(protocol.Envelope{
-				Type:     protocol.MsgPeerLeft,
-				SenderID: "coordinator",
-				Payload:  leftPayload,
-			})
-			for _, other := range c.hub.clients {
-				select {
-				case other.sendChan <- leftEnv:
-				default:
+			if current, ok := c.hub.clients[c.nodeID]; ok && current == c {
+				delete(c.hub.clients, c.nodeID)
+				// Broadcast peer left notification to all remaining nodes
+				leftPayload, _ := json.Marshal(protocol.PeerEventPayload{NodeID: c.nodeID})
+				leftEnv, _ := json.Marshal(protocol.Envelope{
+					Type:     protocol.MsgPeerLeft,
+					SenderID: "coordinator",
+					Payload:  leftPayload,
+				})
+				for _, other := range c.hub.clients {
+					select {
+					case other.sendChan <- leftEnv:
+					default:
+					}
 				}
 			}
-			c.hub.mu.Unlock()
 		}
+		c.hub.mu.Unlock()
 		_ = c.conn.Close()
 	}()
 
-	// Section 6.3: "Fix: pong handler, read deadline, 20 s ping ticker"
-	_ = c.conn.SetReadDeadline(time.Now().Add(60 * time.Second))
-	c.conn.SetPongHandler(func(string) error {
-		_ = c.conn.SetReadDeadline(time.Now().Add(60 * time.Second))
-		return nil
-	})
+	// Enforce a short initial deadline so idle unregistered sockets cannot camp indefinitely.
+	_ = c.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 
 	for {
 		_, msg, err := c.conn.ReadMessage()
@@ -522,6 +547,13 @@ func (c *clientConn) readPump() {
 			if shouldPersist {
 				_ = c.hub.persistPinnedKeys()
 			}
+
+			// Registration succeeded: raise read deadline to 60s and install pong handler.
+			_ = c.conn.SetReadDeadline(time.Now().Add(60 * time.Second))
+			c.conn.SetPongHandler(func(string) error {
+				_ = c.conn.SetReadDeadline(time.Now().Add(60 * time.Second))
+				return nil
+			})
 
 			ackPayloadObj := protocol.RegisterAckPayload{
 				NodeID: c.nodeID,
@@ -697,12 +729,10 @@ func (c *clientConn) rejectRegister(targetNodeID, reason string) {
 		TargetID: targetNodeID,
 		Payload:  payloadBytes,
 	})
-	select {
-	case c.sendChan <- errMsg:
-	default:
-	}
-	time.Sleep(50 * time.Millisecond)
 	c.writeMu.Lock()
+	_ = c.conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+	_ = c.conn.WriteMessage(websocket.TextMessage, errMsg)
+	_ = c.conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 	_ = c.conn.WriteMessage(websocket.CloseMessage,
 		websocket.FormatCloseMessage(websocket.ClosePolicyViolation, reason))
 	c.writeMu.Unlock()
@@ -710,23 +740,25 @@ func (c *clientConn) rejectRegister(targetNodeID, reason string) {
 
 // Client connects to the signaling hub and handles peer negotiation.
 type Client struct {
-	mu            sync.Mutex
-	writeMu       sync.Mutex // Serializes all writes to WebSocket connection
-	url           string
-	nodeID        string
-	authToken     string
-	privKey       ed25519.PrivateKey
-	pubKey        ed25519.PublicKey
-	peerKeys      map[string]string // nodeID -> hex-encoded ed25519 public key
-	turnServers   []protocol.TURNServerInfo
-	onTURNRefresh func([]protocol.TURNServerInfo)
-	turnRefreshCh chan time.Duration
-	conn          *websocket.Conn
-	handler       func(protocol.Envelope)
-	reconnectCtx  context.Context
-	cancel        context.CancelFunc
-	sendQueue     chan []byte
-	closed        bool
+	mu              sync.Mutex
+	writeMu         sync.Mutex // Serializes all writes to WebSocket connection
+	url             string
+	nodeID          string
+	authToken       string
+	privKey         ed25519.PrivateKey
+	pubKey          ed25519.PublicKey
+	peerKeys        map[string]string // nodeID -> hex-encoded ed25519 public key
+	turnServers     []protocol.TURNServerInfo
+	onTURNRefresh   func([]protocol.TURNServerInfo)
+	turnRefreshCh   chan time.Duration
+	connReadyCh     chan struct{}
+	peerListWaiters []chan []string
+	conn            *websocket.Conn
+	handler         func(protocol.Envelope)
+	reconnectCtx    context.Context
+	cancel          context.CancelFunc
+	sendQueue       chan []byte
+	closed          bool
 }
 
 // NewClient initializes a signaling client with an ephemeral ed25519 keypair, auto-reconnection, and keepalive.
@@ -774,6 +806,7 @@ func newClientWithKey(wsURL string, nodeID string, privKey ed25519.PrivateKey, h
 		pubKey:        pubKey,
 		peerKeys:      make(map[string]string),
 		turnRefreshCh: make(chan time.Duration, 1),
+		connReadyCh:   make(chan struct{}, 1),
 		handler:       handler,
 		reconnectCtx:  ctx,
 		cancel:        cancel,
@@ -784,7 +817,7 @@ func newClientWithKey(wsURL string, nodeID string, privKey ed25519.PrivateKey, h
 	}
 
 	if err := c.connect(); err != nil {
-		if !allowAsyncDial || errors.Is(err, ErrUnauthorized) {
+		if !allowAsyncDial || errors.Is(err, ErrUnauthorized) || errors.Is(err, ErrRegistrationRejected) {
 			cancel()
 			return nil, err
 		}
@@ -803,18 +836,27 @@ func (c *Client) connect() error {
 		HandshakeTimeout: 5 * time.Second,
 	}
 
+	c.mu.Lock()
+	wsURL := c.url
+	authToken := c.authToken
+	c.mu.Unlock()
+
 	header := make(http.Header)
-	if c.authToken != "" {
-		header.Set("Authorization", "Bearer "+c.authToken)
+	if authToken != "" {
+		header.Set("Authorization", "Bearer "+authToken)
 	}
 
-	conn, resp, err := dialer.DialContext(c.reconnectCtx, c.url, header)
+	conn, resp, err := dialer.DialContext(c.reconnectCtx, wsURL, header)
 	if err != nil {
-		if resp != nil && resp.StatusCode == http.StatusUnauthorized {
-			return fmt.Errorf("%w: %v", ErrUnauthorized, err)
+		if resp != nil {
+			if resp.StatusCode == http.StatusUnauthorized {
+				return fmt.Errorf("%w: %v", ErrUnauthorized, err)
+			}
+			return fmt.Errorf("%w (HTTP %d)", err, resp.StatusCode)
 		}
 		return err
 	}
+	conn.SetReadLimit(256 * 1024)
 
 	// Read server-issued challenge nonce before registering
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
@@ -856,20 +898,92 @@ func (c *Client) connect() error {
 		_ = conn.Close()
 		return errors.New("signaling client closed")
 	}
-	c.conn = conn
 	c.mu.Unlock()
 
 	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
 	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	if err := conn.WriteMessage(websocket.TextMessage, data); err != nil {
+	writeErr := conn.WriteMessage(websocket.TextMessage, data)
+	c.writeMu.Unlock()
+	if writeErr != nil {
+		_ = conn.Close()
 		c.mu.Lock()
 		if c.conn == conn {
-			_ = c.conn.Close()
 			c.conn = nil
 		}
 		c.mu.Unlock()
-		return err
+		return writeErr
+	}
+
+	// Wait synchronously for MsgRegisterAck before considering the connection registered.
+	ackDeadline := time.Now().Add(5 * time.Second)
+	var ackEnv protocol.Envelope
+	for {
+		_ = conn.SetReadDeadline(ackDeadline)
+		_, msg, err := conn.ReadMessage()
+		if err != nil {
+			_ = conn.Close()
+			c.mu.Lock()
+			if c.conn == conn {
+				c.conn = nil
+			}
+			c.mu.Unlock()
+			if websocket.IsCloseError(err, websocket.ClosePolicyViolation) {
+				return fmt.Errorf("%w: %v", ErrRegistrationRejected, err)
+			}
+			return fmt.Errorf("failed to read signaling register ack: %w", err)
+		}
+		var env protocol.Envelope
+		if err := json.Unmarshal(msg, &env); err != nil {
+			continue
+		}
+		if env.Type == protocol.MsgRegisterAck {
+			ackEnv = env
+			break
+		}
+	}
+	_ = conn.SetReadDeadline(time.Time{})
+
+	var ack protocol.RegisterAckPayload
+	if err := json.Unmarshal(ackEnv.Payload, &ack); err != nil {
+		_ = conn.Close()
+		c.mu.Lock()
+		if c.conn == conn {
+			c.conn = nil
+		}
+		c.mu.Unlock()
+		return fmt.Errorf("invalid signaling register ack payload: %w", err)
+	}
+	if ack.Error != "" {
+		_ = conn.Close()
+		c.mu.Lock()
+		if c.conn == conn {
+			c.conn = nil
+		}
+		c.mu.Unlock()
+		return fmt.Errorf("%w: %s", ErrRegistrationRejected, ack.Error)
+	}
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		_ = conn.Close()
+		return errors.New("signaling client closed")
+	}
+	c.conn = conn
+	c.mu.Unlock()
+
+	if c.connReadyCh != nil {
+		select {
+		case c.connReadyCh <- struct{}{}:
+		default:
+		}
+	}
+
+	// Populate TURNServers synchronously before NewClient/NewClientWithKey returns,
+	// and invoke handler with c.mu and c.writeMu released to prevent callback deadlocks.
+	c.processIncomingMetadata(ackEnv)
+	if c.handler != nil {
+		c.handler(ackEnv)
 	}
 	return nil
 }
@@ -899,6 +1013,10 @@ func (c *Client) readLoop() {
 
 		_, msg, err := conn.ReadMessage()
 		if err != nil {
+			if websocket.IsCloseError(err, websocket.ClosePolicyViolation) {
+				_ = c.Close()
+				return
+			}
 			c.mu.Lock()
 			if !c.closed && c.conn == conn {
 				_ = c.conn.Close()
@@ -983,7 +1101,11 @@ func (c *Client) processIncomingMetadata(env protocol.Envelope) {
 		}
 	case protocol.MsgPeerListResponse:
 		var list protocol.PeerListPayload
-		if json.Unmarshal(env.Payload, &list) == nil && len(list.PublicKeys) > 0 {
+		if json.Unmarshal(env.Payload, &list) == nil {
+			nodes := append([]string(nil), list.Nodes...)
+			if nodes == nil {
+				nodes = []string{}
+			}
 			c.mu.Lock()
 			for id, pk := range list.PublicKeys {
 				if id != "" && pk != "" {
@@ -993,7 +1115,16 @@ func (c *Client) processIncomingMetadata(env protocol.Envelope) {
 					}
 				}
 			}
+			waiters := c.peerListWaiters
+			c.peerListWaiters = nil
 			c.mu.Unlock()
+			for _, ch := range waiters {
+				cp := append([]string(nil), nodes...)
+				select {
+				case ch <- cp:
+				default:
+				}
+			}
 		}
 	}
 }
@@ -1068,7 +1199,7 @@ func (c *Client) reconnect() {
 
 		if err := c.connect(); err == nil {
 			return
-		} else if errors.Is(err, ErrUnauthorized) {
+		} else if errors.Is(err, ErrUnauthorized) || errors.Is(err, ErrRegistrationRejected) || websocket.IsCloseError(err, websocket.ClosePolicyViolation) {
 			_ = c.Close()
 			return
 		}
@@ -1092,9 +1223,20 @@ func (c *Client) writeLoop() {
 	}()
 
 	for {
+		c.mu.Lock()
+		hasConn := c.conn != nil
+		c.mu.Unlock()
+
+		var sendCh <-chan []byte
+		if hasConn {
+			sendCh = c.sendQueue
+		}
+
 		select {
 		case <-c.reconnectCtx.Done():
 			return
+		case <-c.connReadyCh:
+			continue
 		case delay := <-c.turnRefreshCh:
 			if turnTimer != nil {
 				turnTimer.Stop()
@@ -1125,7 +1267,7 @@ func (c *Client) writeLoop() {
 					c.mu.Unlock()
 				}
 			}
-		case msg := <-c.sendQueue:
+		case msg := <-sendCh:
 			c.mu.Lock()
 			conn := c.conn
 			c.mu.Unlock()
@@ -1171,6 +1313,10 @@ func (c *Client) Send(env protocol.Envelope) error {
 	if c.closed {
 		c.mu.Unlock()
 		return errors.New("signaling client closed")
+	}
+	if c.conn == nil {
+		c.mu.Unlock()
+		return ErrNotConnected
 	}
 	c.mu.Unlock()
 
@@ -1231,58 +1377,116 @@ func newQueryHTTPClient() *http.Client {
 
 // QueryPeers requests the current list of online node IDs from the coordinator.
 func (c *Client) QueryPeers(ctx context.Context) ([]string, error) {
-	// First attempt via HTTP /api/nodes if reachable
-	httpURL := c.url
-	if strings.HasPrefix(httpURL, "ws://") {
-		httpURL = "http://" + strings.TrimPrefix(httpURL, "ws://")
-	} else if strings.HasPrefix(httpURL, "wss://") {
-		httpURL = "https://" + strings.TrimPrefix(httpURL, "wss://")
-	}
-	httpURL = strings.TrimSuffix(httpURL, "/ws")
+	c.mu.Lock()
+	wsURL := c.url
+	authToken := c.authToken
+	nodeID := c.nodeID
+	c.mu.Unlock()
 
-	req, err := http.NewRequestWithContext(ctx, "GET", httpURL+"/api/nodes", nil)
-	if err == nil {
-		if c.authToken != "" {
-			req.Header.Set("Authorization", "Bearer "+c.authToken)
+	var httpErr error
+	// First attempt via HTTP /api/nodes if reachable
+	u, parseErr := url.Parse(wsURL)
+	if parseErr != nil {
+		httpErr = parseErr
+	} else {
+		switch strings.ToLower(u.Scheme) {
+		case "ws":
+			u.Scheme = "http"
+		case "wss":
+			u.Scheme = "https"
 		}
-		client := newQueryHTTPClient()
-		resp, err := client.Do(req)
-		if err == nil {
-			defer resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				var result struct {
-					Count      int               `json:"count"`
-					Nodes      []string          `json:"nodes"`
-					PublicKeys map[string]string `json:"public_keys,omitempty"`
-				}
-				if err := json.NewDecoder(resp.Body).Decode(&result); err == nil {
-					if result.Nodes == nil {
-						result.Nodes = []string{}
+		p := strings.TrimRight(u.Path, "/")
+		p = strings.TrimSuffix(p, "/ws")
+		p = strings.TrimRight(p, "/")
+		u.Path = p + "/api/nodes"
+		u.RawQuery = ""
+		u.Fragment = ""
+
+		req, err := http.NewRequestWithContext(ctx, "GET", u.String(), nil)
+		if err != nil {
+			httpErr = err
+		} else {
+			if authToken != "" {
+				req.Header.Set("Authorization", "Bearer "+authToken)
+			}
+			client := newQueryHTTPClient()
+			resp, err := client.Do(req)
+			if err != nil {
+				httpErr = err
+			} else {
+				defer resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					var result struct {
+						Count      int               `json:"count"`
+						Nodes      []string          `json:"nodes"`
+						PublicKeys map[string]string `json:"public_keys,omitempty"`
 					}
-					if len(result.PublicKeys) > 0 {
-						c.mu.Lock()
-						for id, pk := range result.PublicKeys {
-							if id != "" && pk != "" {
-								norm := strings.ToLower(pk)
-								if existing, ok := c.peerKeys[id]; !ok || existing == norm {
-									c.peerKeys[id] = norm
+					if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+						httpErr = err
+					} else {
+						if result.Nodes == nil {
+							result.Nodes = []string{}
+						}
+						if len(result.PublicKeys) > 0 {
+							c.mu.Lock()
+							for id, pk := range result.PublicKeys {
+								if id != "" && pk != "" {
+									norm := strings.ToLower(pk)
+									if existing, ok := c.peerKeys[id]; !ok || existing == norm {
+										c.peerKeys[id] = norm
+									}
 								}
 							}
+							c.mu.Unlock()
 						}
-						c.mu.Unlock()
+						return result.Nodes, nil
 					}
-					return result.Nodes, nil
+				} else {
+					httpErr = fmt.Errorf("HTTP %d from %s", resp.StatusCode, u.String())
 				}
 			}
 		}
 	}
 
-	// Also request via WebSocket peer_list_req
-	_ = c.Send(protocol.Envelope{
-		Type:     protocol.MsgPeerListRequest,
-		SenderID: c.nodeID,
-		TargetID: "coordinator",
-	})
+	// Fall back to WebSocket peer_list_req and wait for MsgPeerListResponse
+	peerListCh := make(chan []string, 1)
+	c.mu.Lock()
+	c.peerListWaiters = append(c.peerListWaiters, peerListCh)
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		for i, ch := range c.peerListWaiters {
+			if ch == peerListCh {
+				c.peerListWaiters = append(c.peerListWaiters[:i], c.peerListWaiters[i+1:]...)
+				break
+			}
+		}
+		c.mu.Unlock()
+	}()
 
-	return nil, nil
+	if err := c.Send(protocol.Envelope{
+		Type:     protocol.MsgPeerListRequest,
+		SenderID: nodeID,
+		TargetID: "coordinator",
+	}); err != nil {
+		if httpErr != nil {
+			return nil, fmt.Errorf("query peers failed (http: %v; ws: %w)", httpErr, err)
+		}
+		return nil, err
+	}
+
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
+
+	select {
+	case nodes := <-peerListCh:
+		return nodes, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-timer.C:
+		if httpErr != nil {
+			return nil, fmt.Errorf("query peers timed out (http: %v)", httpErr)
+		}
+		return nil, errors.New("query peers timed out waiting for peer_list_resp")
+	}
 }

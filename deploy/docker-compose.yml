@@ -11,10 +11,16 @@ services:
       - UNICOMPUTE_PUBLIC_IP=${PUBLIC_IP:-}
       - UNICOMPUTE_REALM=${REALM:-unicompute.edu}
       - UNICOMPUTE_TURN_SECRET=${TURN_SECRET:-}
+      - UNICOMPUTE_TURN_MIN_PORT=49152
+      - UNICOMPUTE_TURN_MAX_PORT=49252
       - UNICOMPUTE_AUTH_TOKEN=${AUTH_TOKEN:-}
+      - UNICOMPUTE_PINNED_KEYS=/var/lib/unicompute/pinned_keys.json
     ports:
-      - "8080:8080"      # Internal / Direct WebSocket signaling
-      - "3478:3478/udp"  # STUN / Embedded TURN UDP port
+      - "127.0.0.1:8080:8080"      # Localhost-only direct WebSocket signaling (use Caddy for TLS)
+      - "3478:3478/udp"            # STUN / Embedded TURN UDP port
+      - "49152-49252:49152-49252/udp"  # Embedded TURN relay port range
+    volumes:
+      - coordinator_data:/var/lib/unicompute
     networks:
       - unicompute-net
 
@@ -40,5 +46,6 @@ networks:
     driver: bridge
 
 volumes:
+  coordinator_data:
   caddy_data:
   caddy_config:

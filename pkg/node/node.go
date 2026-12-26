@@ -202,9 +202,29 @@ func (n *Node) Start(ctx context.Context) error {
 	n.natReport = report
 
 	// 2. Connect to signaling hub (if URL provided)
+	// Release n.mu around dialing because NewClientAsyncWithKey invokes the
+	// handler synchronously on MsgRegisterAck, and handleSignalingEnvelope acquires n.mu.RLock().
 	var sigErr error
 	if n.cfg.SignalingURL != "" {
-		sigClient, err := signaling.NewClientAsyncWithKey(n.cfg.SignalingURL, n.cfg.NodeID, n.privKey, n.handleSignalingEnvelope, n.cfg.AuthToken)
+		sigURL := n.cfg.SignalingURL
+		nodeID := n.cfg.NodeID
+		privKey := n.privKey
+		authToken := n.cfg.AuthToken
+		n.mu.Unlock()
+		sigClient, err := signaling.NewClientAsyncWithKey(sigURL, nodeID, privKey, n.handleSignalingEnvelope, authToken)
+		n.mu.Lock()
+		if n.closed {
+			if sigClient != nil {
+				_ = sigClient.Close()
+			}
+			return errors.New("node is closed")
+		}
+		if n.started {
+			if sigClient != nil {
+				_ = sigClient.Close()
+			}
+			return nil
+		}
 		if sigClient != nil {
 			n.signaling = sigClient
 		}
@@ -991,13 +1011,38 @@ func (n *Node) ReconnectSignaling(ctx context.Context, newURL string) error {
 		return nil
 	}
 
-	sigClient, err := signaling.NewClientWithKey(newURL, n.cfg.NodeID, n.privKey, n.handleSignalingEnvelope, n.cfg.AuthToken)
+	// Release n.mu around dialing because NewClientWithKey invokes the handler
+	// synchronously on MsgRegisterAck, and handleSignalingEnvelope acquires n.mu.RLock().
+	nodeID := n.cfg.NodeID
+	privKey := n.privKey
+	authToken := n.cfg.AuthToken
+	n.mu.Unlock()
+
+	sigClient, err := signaling.NewClientWithKey(newURL, nodeID, privKey, n.handleSignalingEnvelope, authToken)
+
+	n.mu.Lock()
+	if n.closed {
+		if sigClient != nil {
+			_ = sigClient.Close()
+		}
+		return errors.New("node is closed")
+	}
+	if n.cfg.SignalingURL != newURL {
+		if sigClient != nil {
+			_ = sigClient.Close()
+		}
+		return errors.New("signaling reconnect superseded")
+	}
 	if err != nil {
-		tm.SetSignalingClient(nil)
+		if n.transport != nil {
+			n.transport.SetSignalingClient(nil)
+		}
 		return fmt.Errorf("failed to connect to signaling hub: %w", err)
 	}
 	n.signaling = sigClient
-	tm.SetSignalingClient(sigClient)
+	if n.transport != nil {
+		n.transport.SetSignalingClient(sigClient)
+	}
 	return nil
 }
 

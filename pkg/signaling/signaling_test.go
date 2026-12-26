@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -136,24 +137,16 @@ func TestSignaling_DuplicateNodeIDRejected(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 
 	// Second client attempts to register "node-alpha"
-	c2Ack := make(chan protocol.Envelope, 5)
-	c2, err := NewClient(wsURL, "node-alpha", func(env protocol.Envelope) {
-		if env.Type == protocol.MsgRegisterAck {
-			c2Ack <- env
-		}
-	})
-	if err != nil {
-		t.Fatalf("failed to create c2: %v", err)
+	c2, err := NewClient(wsURL, "node-alpha", func(env protocol.Envelope) {})
+	if err == nil {
+		_ = c2.Close()
+		t.Fatalf("expected duplicate nodeID registration to fail")
 	}
-	defer c2.Close()
-
-	select {
-	case ack := <-c2Ack:
-		if !strings.Contains(string(ack.Payload), "duplicate nodeID registration rejected") {
-			t.Errorf("expected duplicate registration rejection error, got payload: %s", string(ack.Payload))
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for duplicate rejection ack")
+	if !errors.Is(err, ErrRegistrationRejected) {
+		t.Fatalf("expected ErrRegistrationRejected, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "duplicate nodeID registration rejected") {
+		t.Errorf("expected duplicate registration rejection error, got: %v", err)
 	}
 }
 
@@ -276,24 +269,16 @@ func TestSignaling_RejectsImpersonationOfOfflineNodeWithDifferentKey(t *testing.
 	time.Sleep(100 * time.Millisecond)
 
 	// 2. Attacker with valid cluster token but different key tries to hijack offline "trusted-worker".
-	attackerAck := make(chan protocol.Envelope, 2)
-	attackerClient, err := NewClientWithKey(wsURL, "trusted-worker", attackerPriv, func(env protocol.Envelope) {
-		if env.Type == protocol.MsgRegisterAck {
-			attackerAck <- env
-		}
-	}, authToken)
-	if err != nil {
-		t.Fatalf("attacker websocket dial failed: %v", err)
+	attackerClient, err := NewClientWithKey(wsURL, "trusted-worker", attackerPriv, func(env protocol.Envelope) {}, authToken)
+	if err == nil {
+		_ = attackerClient.Close()
+		t.Fatalf("expected impersonation attempt to fail")
 	}
-	defer attackerClient.Close()
-
-	select {
-	case ack := <-attackerAck:
-		if !strings.Contains(string(ack.Payload), "nodeID public key mismatch") {
-			t.Fatalf("expected 'nodeID public key mismatch' rejection, got: %s", string(ack.Payload))
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for impersonation rejection ack")
+	if !errors.Is(err, ErrRegistrationRejected) {
+		t.Fatalf("expected ErrRegistrationRejected, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "nodeID public key mismatch") {
+		t.Fatalf("expected 'nodeID public key mismatch' rejection, got: %v", err)
 	}
 
 	// 3. Also verify unsigned raw MsgRegister is rejected with ClosePolicyViolation
@@ -368,13 +353,26 @@ func TestSignaling_OriginCheckAndAsyncReconnect(t *testing.T) {
 		t.Errorf("expected 403 Forbidden for cross-origin dial, got %d", resp.StatusCode)
 	}
 
-	// 2. Same-host / loopback origin must succeed
-	goodHeaders := http.Header{"Origin": {"http://127.0.0.1:8080"}}
+	// 2. Same-host origin must succeed; mismatched loopback port must be rejected with 403 Forbidden
+	goodHeaders := http.Header{"Origin": {"http://" + hub.Addr()}}
 	cGood, _, err := websocket.DefaultDialer.Dial(wsURL, goodHeaders)
 	if err != nil {
-		t.Fatalf("expected loopback Origin dial to succeed, got %v", err)
+		t.Fatalf("expected same-host Origin dial to succeed, got %v", err)
 	}
 	_ = cGood.Close()
+
+	mismatchHeaders := http.Header{"Origin": {"http://127.0.0.1:1"}}
+	_, mismatchResp, err := websocket.DefaultDialer.Dial(wsURL, mismatchHeaders)
+	if err == nil {
+		t.Fatalf("expected mismatched-port loopback Origin dial to fail")
+	}
+	if mismatchResp == nil || mismatchResp.StatusCode != http.StatusForbidden {
+		status := 0
+		if mismatchResp != nil {
+			status = mismatchResp.StatusCode
+		}
+		t.Errorf("expected 403 Forbidden for mismatched-port Origin dial, got %d", status)
+	}
 	_ = hub.Close()
 
 	// 3. Test NewClientAsync when coordinator starts AFTER client boots
@@ -704,24 +702,16 @@ func TestHub_PersistentTOFUAndTURNCredentials(t *testing.T) {
 	defer hub2.Close()
 
 	// Attacker with different key must be rejected by persisted TOFU key
-	attAck := make(chan protocol.Envelope, 2)
-	attClient, err := NewClientWithKey(hub2.URL(), "persist-node", attackerPriv, func(env protocol.Envelope) {
-		if env.Type == protocol.MsgRegisterAck {
-			attAck <- env
-		}
-	})
-	if err != nil {
-		t.Fatalf("attacker dial failed: %v", err)
+	attClient, err := NewClientWithKey(hub2.URL(), "persist-node", attackerPriv, func(env protocol.Envelope) {})
+	if err == nil {
+		_ = attClient.Close()
+		t.Fatalf("expected persisted TOFU rejection error")
 	}
-	defer attClient.Close()
-
-	select {
-	case ack := <-attAck:
-		if !strings.Contains(string(ack.Payload), "nodeID public key mismatch") {
-			t.Fatalf("expected persisted TOFU rejection, got: %s", string(ack.Payload))
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for persisted TOFU rejection")
+	if !errors.Is(err, ErrRegistrationRejected) {
+		t.Fatalf("expected ErrRegistrationRejected, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "nodeID public key mismatch") {
+		t.Fatalf("expected persisted TOFU rejection, got: %v", err)
 	}
 
 	// Legitimate node reconnects with original key
@@ -1095,25 +1085,15 @@ func TestHub_BoundedClientAndPinnedKeyCaps(t *testing.T) {
 	}
 	time.Sleep(100 * time.Millisecond)
 
-	// 3rd concurrent client exceeds MaxClients=2
-	c3Ack := make(chan string, 1)
-	c3, err := NewClient(hub.URL(), "cap-node-3", func(env protocol.Envelope) {
-		if env.Type == protocol.MsgRegisterAck {
-			c3Ack <- string(env.Payload)
-		}
-	})
-	if err != nil {
-		t.Fatalf("c3 dial failed: %v", err)
+	// 3rd concurrent client exceeds MaxClients=2 (rejected at upgrade with HTTP 503)
+	c3, err := NewClient(hub.URL(), "cap-node-3", nil)
+	if err == nil {
+		_ = c3.Close()
+		t.Fatalf("expected 3rd concurrent client to be rejected when MaxClients=2")
 	}
-	select {
-	case pl := <-c3Ack:
-		if !strings.Contains(pl, "hub client capacity exceeded") {
-			t.Fatalf("expected client capacity exceeded error, got %s", pl)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for client capacity rejection")
+	if !strings.Contains(err.Error(), "503") {
+		t.Fatalf("expected HTTP 503 Service Unavailable when activeConns at cap, got: %v", err)
 	}
-	_ = c3.Close()
 	_ = c1.Close()
 	_ = c2.Close()
 	time.Sleep(100 * time.Millisecond)
@@ -1128,23 +1108,16 @@ func TestHub_BoundedClientAndPinnedKeyCaps(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 
 	// 4th unique node exceeds MaxPinnedKeys=3
-	c4Ack := make(chan string, 1)
-	c4, err := NewClient(hub.URL(), "cap-node-4", func(env protocol.Envelope) {
-		if env.Type == protocol.MsgRegisterAck {
-			c4Ack <- string(env.Payload)
-		}
-	})
-	if err != nil {
-		t.Fatalf("c4 dial failed: %v", err)
+	c4, err := NewClient(hub.URL(), "cap-node-4", nil)
+	if err == nil {
+		_ = c4.Close()
+		t.Fatalf("expected 4th unique node to fail when MaxPinnedKeys=3")
 	}
-	defer c4.Close()
-	select {
-	case pl := <-c4Ack:
-		if !strings.Contains(pl, "hub pinned keys capacity exceeded") {
-			t.Fatalf("expected pinned keys capacity exceeded error, got %s", pl)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for pinned keys capacity rejection")
+	if !errors.Is(err, ErrRegistrationRejected) {
+		t.Fatalf("expected ErrRegistrationRejected for pinned keys cap, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "hub pinned keys capacity exceeded") {
+		t.Fatalf("expected pinned keys capacity exceeded error, got: %v", err)
 	}
 
 	pub4, _, _ := ed25519.GenerateKey(rand.Reader)
@@ -1152,4 +1125,161 @@ func TestHub_BoundedClientAndPinnedKeyCaps(t *testing.T) {
 		t.Fatalf("expected PinPublicKey to fail when pinned keys cap reached")
 	}
 	_ = fmt.Sprintf("verified")
+}
+
+func TestClient_SendNotConnectedAndQueryPeersWSFallback(t *testing.T) {
+	disconnected := &Client{
+		url:       "ws://127.0.0.1:1/ws",
+		nodeID:    "disc-node",
+		sendQueue: make(chan []byte, 4),
+	}
+	if err := disconnected.Send(protocol.Envelope{Type: protocol.MsgPing, SenderID: "disc-node"}); !errors.Is(err, ErrNotConnected) {
+		t.Fatalf("expected ErrNotConnected when conn is nil, got: %v", err)
+	}
+	if _, err := disconnected.QueryPeers(context.Background()); err == nil {
+		t.Fatalf("expected QueryPeers to return an error when HTTP and WS both fail")
+	}
+
+	hub, err := NewHubWithConfig(HubConfig{
+		ListenAddr: "127.0.0.1:0",
+		TURNURL:    "turn:198.51.100.30:3478",
+		TURNSecret: "sync-turn-secret",
+	})
+	if err != nil {
+		t.Fatalf("NewHubWithConfig failed: %v", err)
+	}
+	defer hub.Close()
+
+	c, err := NewClient(hub.URL(), "sync-turn-node", nil)
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+	defer c.Close()
+
+	// TURNServers must be populated synchronously before NewClient returns.
+	if got := c.TURNServers(); len(got) != 1 || got[0].URL != "turn:198.51.100.30:3478" {
+		t.Fatalf("expected TURNServers populated synchronously on return, got %+v", got)
+	}
+
+	// Point client's HTTP URL at an unreachable port while keeping WS conn live to verify WS fallback.
+	c.mu.Lock()
+	c.url = "ws://127.0.0.1:1/ws"
+	c.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	nodes, err := c.QueryPeers(ctx)
+	if err != nil {
+		t.Fatalf("expected QueryPeers WS fallback to succeed, got: %v", err)
+	}
+	found := false
+	for _, id := range nodes {
+		if id == "sync-turn-node" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected sync-turn-node in WS fallback peer list, got %v", nodes)
+	}
+}
+
+func TestHub_CloseClosesUnregisteredActiveConns(t *testing.T) {
+	hub, err := NewHubWithConfig(HubConfig{
+		ListenAddr: "127.0.0.1:0",
+		MaxClients: 2,
+	})
+	if err != nil {
+		t.Fatalf("NewHubWithConfig failed: %v", err)
+	}
+
+	// Open an unregistered WebSocket connection (never sends MsgRegister).
+	conn, _, err := websocket.DefaultDialer.Dial(hub.URL(), nil)
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	defer conn.Close()
+
+	// Wait briefly until the hub tracks it in activeConns.
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		hub.mu.RLock()
+		n := len(hub.activeConns)
+		hub.mu.RUnlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	hub.mu.RLock()
+	tracked := len(hub.activeConns)
+	hub.mu.RUnlock()
+	if tracked != 1 {
+		t.Fatalf("expected 1 tracked unregistered activeConn, got %d", tracked)
+	}
+
+	if err := hub.Close(); err != nil {
+		t.Fatalf("hub.Close failed: %v", err)
+	}
+
+	// The unregistered socket must be closed promptly by Hub.Close().
+	_ = conn.SetReadDeadline(time.Now().Add(1 * time.Second))
+	for {
+		if _, _, err := conn.ReadMessage(); err != nil {
+			break
+		}
+	}
+}
+
+func TestClient_ReconnectStopsOnRegistrationRejected(t *testing.T) {
+	hub, err := NewHub("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("NewHub failed: %v", err)
+	}
+	defer hub.Close()
+
+	// Occupy nodeID "dup-reconnect" so any reconnect attempt is rejected.
+	holder, err := NewClient(hub.URL(), "dup-reconnect", nil)
+	if err != nil {
+		t.Fatalf("holder failed: %v", err)
+	}
+	defer holder.Close()
+
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("keygen failed: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	c := &Client{
+		url:           hub.URL(),
+		nodeID:        "dup-reconnect",
+		privKey:       priv,
+		pubKey:        priv.Public().(ed25519.PublicKey),
+		peerKeys:      make(map[string]string),
+		turnRefreshCh: make(chan time.Duration, 1),
+		connReadyCh:   make(chan struct{}, 1),
+		reconnectCtx:  ctx,
+		cancel:        cancel,
+		sendQueue:     make(chan []byte, 4),
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.reconnect()
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		_ = c.Close()
+		t.Fatalf("expected reconnect() to stop permanently on ErrRegistrationRejected")
+	}
+
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	if !closed {
+		t.Fatalf("expected client to be permanently closed after ErrRegistrationRejected in reconnect()")
+	}
 }

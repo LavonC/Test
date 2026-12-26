@@ -44,8 +44,31 @@ func NewEmbeddedTURN(cfg TURNConfig) (*EmbeddedTURN, error) {
 	if cfg.PublicIP == "" {
 		cfg.PublicIP = "127.0.0.1"
 	}
+	relayIP := net.ParseIP(cfg.PublicIP)
+	if relayIP == nil {
+		return nil, fmt.Errorf("invalid TURN PublicIP %q", cfg.PublicIP)
+	}
+	if cfg.MinPort == 0 {
+		cfg.MinPort = 49152
+	}
+	if cfg.MaxPort == 0 {
+		cfg.MaxPort = 49252
+	}
+	if cfg.MinPort < 1024 {
+		return nil, fmt.Errorf("invalid TURN MinPort %d: must be >= 1024", cfg.MinPort)
+	}
+	if cfg.MinPort > cfg.MaxPort {
+		return nil, fmt.Errorf("invalid TURN port range %d-%d: MinPort must be <= MaxPort", cfg.MinPort, cfg.MaxPort)
+	}
 
-	udpListener, err := net.ListenPacket("udp4", "0.0.0.0:"+strconv.Itoa(cfg.Port))
+	network := "udp4"
+	bindAddr := "0.0.0.0"
+	if relayIP.To4() == nil {
+		network = "udp6"
+		bindAddr = "::"
+	}
+
+	udpListener, err := net.ListenPacket(network, net.JoinHostPort(bindAddr, strconv.Itoa(cfg.Port)))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create TURN UDP listener on port %d: %w", cfg.Port, err)
 	}
@@ -77,9 +100,11 @@ func NewEmbeddedTURN(cfg TURNConfig) (*EmbeddedTURN, error) {
 		PacketConnConfigs: []turn.PacketConnConfig{
 			{
 				PacketConn: udpListener,
-				RelayAddressGenerator: &turn.RelayAddressGeneratorStatic{
-					RelayAddress: net.ParseIP(cfg.PublicIP),
-					Address:      "0.0.0.0",
+				RelayAddressGenerator: &turn.RelayAddressGeneratorPortRange{
+					RelayAddress: relayIP,
+					Address:      bindAddr,
+					MinPort:      cfg.MinPort,
+					MaxPort:      cfg.MaxPort,
 				},
 			},
 		},

@@ -97,24 +97,44 @@ func IsPrivateIPv4(ip net.IP) bool {
 // Section 6.3: "Hyper-V, WSL, Docker and VPN adapters each generate an unroutable host candidate,
 // wasting connectivity checks. Fix: SetInterfaceFilter"
 func IsVirtualInterface(name string) bool {
-	lower := strings.ToLower(name)
-	virtualKeywords := []string{
-		"vethernet", // Hyper-V & WSL virtual switches on Windows
-		"docker",    // Docker bridge
-		"vbox",      // VirtualBox
-		"vmware",    // VMware
-		"tailscale", // Tailscale virtual adapter
-		"tap",       // TAP-Windows adapter
-		"tun",       // TUN adapter
-		"wireguard", // WireGuard adapter
-		"wg",        // WireGuard short
-		"openvpn",   // OpenVPN
-		"teredo",    // Teredo tunneling
-		"isatap",    // ISATAP
-		"npcap",     // Npcap loopback
-		"loopback",  // Loopback
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "lo" {
+		return true
 	}
 
+	virtualPrefixes := []string{
+		"br-",
+		"veth",
+		"virbr",
+		"docker",
+		"cni",
+		"flannel",
+		"podman",
+		"tailscale",
+		"utun",
+		"wg",
+		"tun",
+		"tap",
+		"vboxnet",
+		"vmnet",
+	}
+	for _, prefix := range virtualPrefixes {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+
+	virtualKeywords := []string{
+		"vethernet",  // Hyper-V & WSL virtual switches on Windows
+		"vmware",     // VMware
+		"virtualbox", // VirtualBox
+		"openvpn",    // OpenVPN
+		"wireguard",  // WireGuard adapter
+		"teredo",     // Teredo tunneling
+		"isatap",     // ISATAP
+		"npcap",      // Npcap loopback
+		"loopback",   // Loopback
+	}
 	for _, kw := range virtualKeywords {
 		if strings.Contains(lower, kw) {
 			return true
@@ -138,15 +158,19 @@ func IsTransientSocketError(err error) bool {
 	if err == nil {
 		return false
 	}
-	errStr := err.Error()
-	// Check for WSAECONNRESET (10054) and WSAENETRESET (10052)
-	if strings.Contains(errStr, "10054") ||
-		strings.Contains(errStr, "10052") ||
-		strings.Contains(errStr, "connection reset") ||
-		strings.Contains(errStr, "network reset") {
+	if isTransientErrno(err) {
 		return true
 	}
-	return false
+	lower := strings.ToLower(err.Error())
+	if strings.Contains(lower, "i/o timeout") {
+		return false
+	}
+	return strings.Contains(lower, "connection reset") ||
+		strings.Contains(lower, "network reset") ||
+		strings.Contains(lower, "wsaeconnreset") ||
+		strings.Contains(lower, "wsaenetreset") ||
+		strings.Contains(lower, "(10054)") ||
+		strings.Contains(lower, "(10052)")
 }
 
 // Classifier coordinates dual-stack STUN probing and NAT characterization.
@@ -195,7 +219,15 @@ func NewClassifier(stunServers4 []string, stunServers6 []string) *Classifier {
 // ProbeSTUNWithConn sends a STUN binding request over an existing PacketConn to test mapping.
 func ProbeSTUNWithConn(ctx context.Context, conn net.PacketConn, serverAddr string) (*stun.XORMappedAddress, error) {
 	cleanedAddr := cleanSTUNAddr(serverAddr)
-	rAddr, err := net.ResolveUDPAddr("udp", cleanedAddr)
+	netFam := "udp"
+	if ua, ok := conn.LocalAddr().(*net.UDPAddr); ok && ua.IP != nil {
+		if ua.IP.To4() != nil {
+			netFam = "udp4"
+		} else {
+			netFam = "udp6"
+		}
+	}
+	rAddr, err := net.ResolveUDPAddr(netFam, cleanedAddr)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve STUN server %s: %w", serverAddr, err)
 	}
@@ -314,11 +346,33 @@ func (c *Classifier) Classify(ctx context.Context) (*NATReport, error) {
 		}
 	}
 
-	// 2. Dual-stack STUN probe: IPv4 from a single local socket to properly test mapping behavior
-	var mappedV4_1, mappedV4_2 *stun.XORMappedAddress
+	// 2 & 3. Run IPv4 dual-STUN and IPv6 STUN probes concurrently so an unreachable IPv4 server cannot starve IPv6.
+	type v4ProbeResult struct {
+		mapped1     *stun.XORMappedAddress
+		mapped2     *stun.XORMappedAddress
+		publicIPv4  string
+		supported   bool
+		behindCGNAT bool
+	}
+	type v6ProbeResult struct {
+		publicIPv6 string
+		supported  bool
+	}
+
+	var (
+		v4Res v4ProbeResult
+		v6Res v6ProbeResult
+		wg    sync.WaitGroup
+	)
+
 	if len(c.stunServers4) > 0 {
-		connV4, err := net.ListenPacket("udp4", ":0")
-		if err == nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			connV4, err := net.ListenPacket("udp4", ":0")
+			if err != nil {
+				return
+			}
 			defer connV4.Close()
 			if udpConn, ok := connV4.(*net.UDPConn); ok {
 				_ = udpConn.SetReadBuffer(512 * 1024)
@@ -328,39 +382,63 @@ func (c *Classifier) Classify(ctx context.Context) (*NATReport, error) {
 			mapped1, err1 := ProbeSTUNWithConn(ctxV4, connV4, c.stunServers4[0])
 			cancelV4()
 			if err1 == nil && mapped1 != nil {
-				mappedV4_1 = mapped1
-				report.PublicIPv4 = mapped1.IP.String()
-				report.IPv4Supported = true
+				v4Res.mapped1 = mapped1
+				v4Res.publicIPv4 = mapped1.IP.String()
+				v4Res.supported = true
 				if IsCGNAT(mapped1.IP) {
-					report.IsBehindCGNAT = true
+					v4Res.behindCGNAT = true
 				}
 			}
 
 			// Probe second server FROM THE SAME LOCAL SOCKET to test Endpoint-Independent (Cone) vs Endpoint-Dependent (Symmetric)
-			if len(c.stunServers4) > 1 && mappedV4_1 != nil {
+			if len(c.stunServers4) > 1 && v4Res.mapped1 != nil {
 				ctxV4_2, cancelV4_2 := context.WithTimeout(ctx, 3*time.Second)
 				mapped2, err2 := ProbeSTUNWithConn(ctxV4_2, connV4, c.stunServers4[1])
 				cancelV4_2()
 				if err2 == nil && mapped2 != nil {
-					mappedV4_2 = mapped2
+					v4Res.mapped2 = mapped2
 				}
 			}
-		}
+		}()
 	}
 
-	// 3. Dual-stack STUN probe: IPv6
 	if len(c.stunServers6) > 0 {
-		connV6, err := net.ListenPacket("udp6", ":0")
-		if err == nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			connV6, err := net.ListenPacket("udp6", ":0")
+			if err != nil {
+				return
+			}
 			defer connV6.Close()
 			ctxV6, cancelV6 := context.WithTimeout(ctx, 3*time.Second)
 			mapped6, err6 := ProbeSTUNWithConn(ctxV6, connV6, c.stunServers6[0])
 			cancelV6()
 			if err6 == nil && mapped6 != nil {
-				report.PublicIPv6 = mapped6.IP.String()
-				report.IPv6Supported = true
+				v6Res.publicIPv6 = mapped6.IP.String()
+				v6Res.supported = true
 			}
-		}
+		}()
+	}
+
+	wg.Wait()
+
+	mappedV4_1 := v4Res.mapped1
+	mappedV4_2 := v4Res.mapped2
+	if v4Res.publicIPv4 != "" {
+		report.PublicIPv4 = v4Res.publicIPv4
+	}
+	if v4Res.supported {
+		report.IPv4Supported = true
+	}
+	if v4Res.behindCGNAT {
+		report.IsBehindCGNAT = true
+	}
+	if v6Res.publicIPv6 != "" {
+		report.PublicIPv6 = v6Res.publicIPv6
+	}
+	if v6Res.supported {
+		report.IPv6Supported = true
 	}
 
 	// 4. Determine NAT classification

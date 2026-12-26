@@ -20,18 +20,29 @@ sudo ufw allow 80/tcp comment 'HTTP (ACME)'
 sudo ufw allow 443/tcp comment 'HTTPS / WSS Signaling'
 sudo ufw allow 8080/tcp comment 'Coordinator Direct WS/HTTP'
 sudo ufw allow 3478/udp comment 'STUN / Embedded TURN'
+sudo ufw allow 49152:49252/udp comment 'Embedded TURN Relay Ports'
 sudo ufw --force enable
 
 # 3. Detect Public IP
 PUBLIC_IP=$(curl -s https://api.ipify.org || curl -s https://ifconfig.me || echo "127.0.0.1")
 echo "[INFO] Detected Public IP: ${PUBLIC_IP}"
 
-# 4. Install Go 1.22+ if not installed
+# 4. Install Go 1.27.5 if not installed
 if ! command -v go &> /dev/null; then
-    echo "[INFO] Installing Go 1.22.8..."
-    wget -q https://go.dev/dl/go1.22.8.linux-amd64.tar.gz
-    sudo rm -rf /usr/local/go && sudo tar -C /usr/local -xzf go1.22.8.linux-amd64.tar.gz
-    rm go1.22.8.linux-amd64.tar.gz
+    DEB_ARCH=$(dpkg --print-architecture)
+    case "${DEB_ARCH}" in
+        amd64|arm64)
+            GO_ARCH="${DEB_ARCH}"
+            ;;
+        *)
+            echo "[ERROR] Unsupported architecture: ${DEB_ARCH}" >&2
+            exit 1
+            ;;
+    esac
+    echo "[INFO] Installing Go 1.27.5 (${GO_ARCH})..."
+    wget -q "https://go.dev/dl/go1.27.5.linux-${GO_ARCH}.tar.gz"
+    sudo rm -rf /usr/local/go && sudo tar -C /usr/local -xzf "go1.27.5.linux-${GO_ARCH}.tar.gz"
+    rm "go1.27.5.linux-${GO_ARCH}.tar.gz"
     echo 'export PATH=$PATH:/usr/local/go/bin' >> ~/.profile
     export PATH=$PATH:/usr/local/go/bin
 fi
@@ -48,22 +59,29 @@ sudo mv /tmp/unicompute-coordinator /opt/unicompute/unicompute-coordinator
 sudo chmod +x /opt/unicompute/unicompute-coordinator
 sudo chown unicompute:unicompute /opt/unicompute/unicompute-coordinator
 
-# 7. Install Persistent Environment Config (preserve existing UNICOMPUTE_AUTH_TOKEN if present)
+# 7. Install Persistent Environment Config (preserve existing secrets if present)
 EXISTING_AUTH_TOKEN=""
-if [ -f /etc/default/unicompute-coordinator ]; then
-    EXISTING_AUTH_TOKEN=$(grep -E '^UNICOMPUTE_AUTH_TOKEN=' /etc/default/unicompute-coordinator | cut -d'=' -f2- || true)
+EXISTING_TURN_SECRET=""
+if sudo test -f /etc/default/unicompute-coordinator; then
+    EXISTING_AUTH_TOKEN=$(sudo grep -E '^UNICOMPUTE_AUTH_TOKEN=' /etc/default/unicompute-coordinator | cut -d'=' -f2- || true)
+    EXISTING_TURN_SECRET=$(sudo grep -E '^UNICOMPUTE_TURN_SECRET=' /etc/default/unicompute-coordinator | cut -d'=' -f2- || true)
 fi
 if [ -z "${EXISTING_AUTH_TOKEN}" ]; then
     EXISTING_AUTH_TOKEN="${UNICOMPUTE_AUTH_TOKEN:-$(openssl rand -hex 24 2>/dev/null || head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')}"
 fi
+if [ -z "${EXISTING_TURN_SECRET}" ]; then
+    EXISTING_TURN_SECRET="${UNICOMPUTE_TURN_SECRET:-$(openssl rand -hex 24 2>/dev/null || head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')}"
+fi
 
-sudo bash -c "cat <<EOF > /etc/default/unicompute-coordinator
+sudo sh -c 'umask 077 && cat > /etc/default/unicompute-coordinator' <<EOF
 PUBLIC_IP=${PUBLIC_IP}
 UNICOMPUTE_LISTEN=0.0.0.0:8080
 UNICOMPUTE_PUBLIC_IP=${PUBLIC_IP}
 UNICOMPUTE_REALM=unicompute.edu
 UNICOMPUTE_AUTH_TOKEN=${EXISTING_AUTH_TOKEN}
-EOF"
+UNICOMPUTE_TURN_SECRET=${EXISTING_TURN_SECRET}
+UNICOMPUTE_PINNED_KEYS=/opt/unicompute/pinned_keys.json
+EOF
 sudo chmod 600 /etc/default/unicompute-coordinator
 
 # 8. Install Systemd Service

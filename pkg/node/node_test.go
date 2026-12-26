@@ -1731,4 +1731,40 @@ func TestNode_TURNCredentialRefreshUpdatesTransport(t *testing.T) {
 	}
 }
 
+func TestNode_ReconnectSignalingWithTURN_NoDeadlock(t *testing.T) {
+	hub, err := signaling.NewHubWithConfig(signaling.HubConfig{
+		ListenAddr:     "127.0.0.1:0",
+		TURNURL:        "turn:198.51.100.31:3478",
+		TURNSecret:     "reconnect-turn-secret",
+		TURNTTLSeconds: 60,
+	})
+	if err != nil {
+		t.Fatalf("NewHubWithConfig failed: %v", err)
+	}
+	defer hub.Close()
+
+	n, err := NewNode(NodeConfig{
+		NodeID:       "reconnect-turn-node",
+		PoolID:       "pool-turn",
+		StorageDir:   t.TempDir(),
+		StorageQuota: 10 * 1024 * 1024,
+	})
+	if err != nil {
+		t.Fatalf("NewNode failed: %v", err)
+	}
+	defer n.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := n.Start(ctx); err != nil {
+		t.Fatalf("Node.Start failed: %v", err)
+	}
+	if err := n.ReconnectSignaling(ctx, hub.URL()); err != nil {
+		t.Fatalf("Node.ReconnectSignaling with TURN hub failed: %v", err)
+	}
+	if got := n.transport.DynamicTURNServers(); len(got) != 1 || got[0].URL != "turn:198.51.100.31:3478" {
+		t.Fatalf("expected ReconnectSignaling to populate DynamicTURNServers immediately, got %+v", got)
+	}
+}
+
 
