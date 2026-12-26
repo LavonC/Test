@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/pion/turn/v2"
+	"github.com/pion/turn/v4"
 )
 
 // TURNConfig holds settings for an embedded TURN server.
@@ -27,7 +27,7 @@ type TURNConfig struct {
 	MaxPort  uint16
 }
 
-// EmbeddedTURN wraps pion/turn/v2 for local and coordinator-embedded relay capabilities.
+// EmbeddedTURN wraps pion/turn/v4 for local and coordinator-embedded relay capabilities.
 type EmbeddedTURN struct {
 	mu     sync.Mutex
 	server *turn.Server

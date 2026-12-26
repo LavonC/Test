@@ -8,7 +8,6 @@ mkdir -p bin
 # Compile static binaries bypassing host glibc version locks (runs on Glibc 2.27, 2.31, 2.39+)
 CGO_ENABLED=0 go build -ldflags="-s -w" -o bin/unicompute-node ./cmd/unicompute-node
 CGO_ENABLED=0 go build -ldflags="-s -w" -o bin/unicompute-coordinator ./cmd/unicompute-coordinator
-CGO_ENABLED=0 go build -ldflags="-s -w" -o bin/unicompute-relay ./cmd/unicompute-relay
 CGO_ENABLED=0 go build -ldflags="-s -w" -o bin/verify-obj3 ./cmd/verify-obj3
 CGO_ENABLED=0 go build -ldflags="-s -w" -o bin/unicompute-gui ./cmd/unicompute-gui
 

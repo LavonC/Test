@@ -160,8 +160,8 @@ func TestSystemExecutor_OutputCapped(t *testing.T) {
 	if !strings.HasSuffix(str, "\n[output truncated]") {
 		t.Errorf("expected string to end with truncation notice")
 	}
-	if buf.buf.Len() > 1024 {
-		t.Errorf("expected buffer len <= 1024, got %d", buf.buf.Len())
+	if buf.Len() > 1024 {
+		t.Errorf("expected buffer len <= 1024, got %d", buf.Len())
 	}
 
 	executor := NewSystemExecutor()

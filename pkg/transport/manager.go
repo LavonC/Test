@@ -11,13 +11,13 @@ import (
 	"fmt"
 	"net"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/pion/webrtc/v3"
+	"github.com/pion/webrtc/v4"
+	"github.com/unicompute/obj1/internal/iceurl"
 	"github.com/unicompute/obj1/pkg/instrumentation"
 	"github.com/unicompute/obj1/pkg/nat"
 	"github.com/unicompute/obj1/pkg/protocol"
@@ -30,6 +30,7 @@ type Manager struct {
 	mu                 sync.Mutex
 	cfg                Config
 	api                *webrtc.API
+	includeLoopback    bool
 	sigClient          *signaling.Client
 	tracker            *instrumentation.Tracker
 	privKey            ed25519.PrivateKey
@@ -46,8 +47,13 @@ type Manager struct {
 
 const maxPendingCandidatesPerSession = 64
 
-// NewManager creates a new WebRTC transport manager with PDF-specified engine tuning.
-func NewManager(cfg Config, sigClient *signaling.Client, tracker *instrumentation.Tracker) (*Manager, error) {
+// newWebRTCAPI constructs a WebRTC API with UniCompute's engine tuning.
+// In pion/ice/v4, SetInterfaceFilter also constrains TURN relay client bind
+// addresses to surviving interfaces; includeLoopback is enabled only when a
+// loopback TURN server (127.0.0.0/8, ::1, localhost) is configured so normal
+// nodes never gather/advertise loopback host candidates or probe public STUN/TURN
+// from 127.0.0.1.
+func newWebRTCAPI(includeLoopback bool) *webrtc.API {
 	settingEngine := webrtc.SettingEngine{}
 
 	// Fix 1: SCTP receive buffer at 16 MiB (PDF Section 6.3)
@@ -59,11 +65,84 @@ func NewManager(cfg Config, sigClient *signaling.Client, tracker *instrumentatio
 	// Fix 3: 15-second keepalive intervals to prevent home router NAT mapping timeouts (PDF Section 5 & 6.1)
 	settingEngine.SetICETimeouts(20*time.Second, 25*time.Second, 15*time.Second)
 
-	// Fix 4: Host candidates from virtual adapters pruned via SetInterfaceFilter (PDF Section 6.3)
-	settingEngine.SetInterfaceFilter(nat.InterfaceFilter())
+	// Fix 4: Host candidates from virtual adapters pruned via SetInterfaceFilter (PDF Section 6.3).
+	if includeLoopback {
+		settingEngine.SetIncludeLoopbackCandidate(true)
+		baseFilter := nat.InterfaceFilter()
+		settingEngine.SetInterfaceFilter(func(name string) bool {
+			lower := strings.ToLower(name)
+			if strings.Contains(lower, "loopback") && !strings.Contains(lower, "npcap") {
+				return true
+			}
+			return baseFilter(name)
+		})
+	} else {
+		settingEngine.SetInterfaceFilter(nat.InterfaceFilter())
+	}
 
-	// Setting up the API
-	api := webrtc.NewAPI(webrtc.WithSettingEngine(settingEngine))
+	return webrtc.NewAPI(webrtc.WithSettingEngine(settingEngine))
+}
+
+func hasLoopbackTURNURL(rawURL string) bool {
+	for _, part := range strings.Split(rawURL, ",") {
+		cleaned := iceurl.CleanHostPort(part, "3478")
+		if cleaned == "" {
+			continue
+		}
+		host, _, err := net.SplitHostPort(cleaned)
+		if err != nil {
+			continue
+		}
+		host = strings.TrimSuffix(host, ".")
+		if strings.EqualFold(host, "localhost") {
+			return true
+		}
+		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+			return true
+		}
+	}
+	return false
+}
+
+func hasLoopbackTURNConfigs(servers []TURNServerConfig) bool {
+	for _, ts := range servers {
+		if hasLoopbackTURNURL(ts.URL) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasLoopbackICEServers(servers []webrtc.ICEServer) bool {
+	for _, s := range servers {
+		if s.Username == "" && s.Credential == nil {
+			continue
+		}
+		for _, u := range s.URLs {
+			lower := strings.ToLower(strings.TrimSpace(u))
+			if strings.HasPrefix(lower, "turn:") || strings.HasPrefix(lower, "turns:") {
+				if hasLoopbackTURNURL(u) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// NewManager creates a new WebRTC transport manager with PDF-specified engine tuning.
+func NewManager(cfg Config, sigClient *signaling.Client, tracker *instrumentation.Tracker) (*Manager, error) {
+	includeLoopback := hasLoopbackTURNConfigs(cfg.TURNServers)
+	if !includeLoopback && sigClient != nil {
+		for _, ts := range sigClient.TURNServers() {
+			if hasLoopbackTURNURL(ts.URL) {
+				includeLoopback = true
+				break
+			}
+		}
+	}
+
+	api := newWebRTCAPI(includeLoopback)
 
 	if tracker == nil {
 		tracker = instrumentation.NewTracker()
@@ -88,6 +167,7 @@ func NewManager(cfg Config, sigClient *signaling.Client, tracker *instrumentatio
 	m := &Manager{
 		cfg:               cfg,
 		api:               api,
+		includeLoopback:   includeLoopback,
 		sigClient:         sigClient,
 		tracker:           tracker,
 		privKey:           privKey,
@@ -142,79 +222,7 @@ func (m *Manager) getSignalingClient() *signaling.Client {
 // (e.g., stun:host:port, turn:host:port), resolving missing schemes, trimming double-slash syntax,
 // bracketing IPv6 literals, and handling query parameters.
 func formatICEURL(rawURL string, defaultScheme string) string {
-	rawURL = strings.TrimSpace(rawURL)
-	if rawURL == "" {
-		return ""
-	}
-
-	scheme := strings.TrimSuffix(strings.ToLower(defaultScheme), ":")
-	rest := rawURL
-
-	lower := strings.ToLower(rawURL)
-	switch {
-	case strings.HasPrefix(lower, "stun://"):
-		scheme = "stun"
-		rest = rawURL[7:]
-	case strings.HasPrefix(lower, "stuns://"):
-		scheme = "stuns"
-		rest = rawURL[8:]
-	case strings.HasPrefix(lower, "turn://"):
-		scheme = "turn"
-		rest = rawURL[7:]
-	case strings.HasPrefix(lower, "turns://"):
-		scheme = "turns"
-		rest = rawURL[8:]
-	case strings.HasPrefix(lower, "stun:"):
-		scheme = "stun"
-		rest = rawURL[5:]
-	case strings.HasPrefix(lower, "stuns:"):
-		scheme = "stuns"
-		rest = rawURL[6:]
-	case strings.HasPrefix(lower, "turn:"):
-		scheme = "turn"
-		rest = rawURL[5:]
-	case strings.HasPrefix(lower, "turns:"):
-		scheme = "turns"
-		rest = rawURL[6:]
-	default:
-		if strings.HasPrefix(rawURL, "//") {
-			rest = rawURL[2:]
-		}
-	}
-
-	rest = strings.TrimSpace(rest)
-	if rest == "" {
-		return ""
-	}
-
-	// Extract query parameter if present (e.g., ?transport=tcp)
-	var query string
-	if qIdx := strings.Index(rest, "?"); qIdx != -1 {
-		query = rest[qIdx:]
-		rest = strings.TrimSpace(rest[:qIdx])
-		if rest == "" {
-			return ""
-		}
-	}
-
-	// Normalize IPv6 literals to ensure proper bracketing required by RFC 7064/7065 and Pion
-	if !strings.HasPrefix(rest, "[") {
-		if ip := net.ParseIP(rest); ip != nil && strings.Contains(rest, ":") {
-			// Unbracketed IPv6 without port (e.g., 2001:db8::1 or ::1)
-			rest = "[" + rest + "]"
-		} else if lastColon := strings.LastIndex(rest, ":"); lastColon != -1 {
-			// Check for unbracketed IPv6 with port (e.g., 2001:db8::1:19302)
-			possibleIP := rest[:lastColon]
-			possiblePort := rest[lastColon+1:]
-			if ip := net.ParseIP(possibleIP); ip != nil && strings.Contains(possibleIP, ":") {
-				if _, err := strconv.Atoi(possiblePort); err == nil {
-					rest = "[" + possibleIP + "]:" + possiblePort
-				}
-			}
-		}
-	}
-
-	return scheme + ":" + rest + query
+	return iceurl.FormatICEURL(rawURL, defaultScheme)
 }
 
 // buildICEServers converts config STUN and TURN entries (plus coordinator-issued TURN credentials) to Pion ICEServers.
@@ -489,7 +497,7 @@ func (m *Manager) ConnectPeer(ctx context.Context, targetPeerID string) (*PeerCo
 		ICEServers: m.buildICEServers(),
 	}
 
-	pc, err := m.api.NewPeerConnection(webrtcCfg)
+	pc, err := m.apiForICEServers(webrtcCfg.ICEServers).NewPeerConnection(webrtcCfg)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create PeerConnection: %w", err)
 	}
@@ -747,7 +755,7 @@ func (m *Manager) handleOffer(remotePeerID string, sdp protocol.SDPPayload) erro
 		ICEServers: m.buildICEServers(),
 	}
 
-	pc, err := m.api.NewPeerConnection(webrtcCfg)
+	pc, err := m.apiForICEServers(webrtcCfg.ICEServers).NewPeerConnection(webrtcCfg)
 	if err != nil {
 		return err
 	}
@@ -1049,6 +1057,43 @@ func (m *Manager) bindSignalingTURNRefresh(sig *signaling.Client) {
 	})
 }
 
+// apiForICEServers returns a WebRTC API matching whether the given ICE servers
+// require loopback access for a local TURN relay.
+func (m *Manager) apiForICEServers(servers []webrtc.ICEServer) *webrtc.API {
+	needLoopback := hasLoopbackICEServers(servers)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if needLoopback != m.includeLoopback {
+		m.includeLoopback = needLoopback
+		m.api = newWebRTCAPI(needLoopback)
+	}
+	return m.api
+}
+
+func (m *Manager) refreshAPILoopback() {
+	sig := m.getSignalingClient()
+	var sigTURN []protocol.TURNServerInfo
+	if sig != nil {
+		sigTURN = sig.TURNServers()
+	}
+
+	m.mu.Lock()
+	needLoopback := hasLoopbackTURNConfigs(m.cfg.TURNServers) || hasLoopbackTURNConfigs(m.dynamicTURNServers)
+	if !needLoopback {
+		for _, ts := range sigTURN {
+			if hasLoopbackTURNURL(ts.URL) {
+				needLoopback = true
+				break
+			}
+		}
+	}
+	if needLoopback != m.includeLoopback {
+		m.includeLoopback = needLoopback
+		m.api = newWebRTCAPI(needLoopback)
+	}
+	m.mu.Unlock()
+}
+
 // SetSignalingClient dynamically updates the signaling client instance.
 func (m *Manager) SetSignalingClient(sig *signaling.Client) {
 	m.mu.Lock()
@@ -1058,13 +1103,15 @@ func (m *Manager) SetSignalingClient(sig *signaling.Client) {
 	}
 	m.mu.Unlock()
 	m.bindSignalingTURNRefresh(sig)
+	m.refreshAPILoopback()
 }
 
 // SetDynamicTURNServers replaces coordinator-issued TURN server configurations.
 func (m *Manager) SetDynamicTURNServers(servers []TURNServerConfig) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.dynamicTURNServers = append([]TURNServerConfig(nil), servers...)
+	m.mu.Unlock()
+	m.refreshAPILoopback()
 }
 
 // DynamicTURNServers returns a copy of coordinator-issued dynamic TURN servers.

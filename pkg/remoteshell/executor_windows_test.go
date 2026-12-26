@@ -6,7 +6,12 @@ import (
 	"syscall"
 )
 
-var procWaitForSingleObject = kernel32.NewProc("WaitForSingleObject")
+var (
+	testKernel32            = syscall.NewLazyDLL("kernel32.dll")
+	procOpenProcess         = testKernel32.NewProc("OpenProcess")
+	procCloseHandle         = testKernel32.NewProc("CloseHandle")
+	procWaitForSingleObject = testKernel32.NewProc("WaitForSingleObject")
+)
 
 const (
 	processSynchronizeAndQuery = 0x00101000 // SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION

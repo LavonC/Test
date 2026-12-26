@@ -2,14 +2,14 @@
 package remoteshell
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"os"
 	"os/exec"
 	"runtime"
-	"sync"
 	"time"
+
+	"github.com/unicompute/obj1/internal/capbuf"
 )
 
 const (
@@ -18,40 +18,15 @@ const (
 )
 
 type cappedBuffer struct {
-	mu        sync.Mutex
-	buf       bytes.Buffer
-	limit     int
-	truncated bool
+	*capbuf.Buffer
 }
 
 func newCappedBuffer(limit int) *cappedBuffer {
-	return &cappedBuffer{limit: limit}
-}
-
-func (b *cappedBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	remaining := b.limit - b.buf.Len()
-	if remaining > 0 {
-		if remaining > len(p) {
-			remaining = len(p)
-		}
-		_, _ = b.buf.Write(p[:remaining])
-	}
-	if len(p) > remaining {
-		b.truncated = true
-	}
-	return len(p), nil
+	return &cappedBuffer{Buffer: capbuf.New(limit)}
 }
 
 func (b *cappedBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	str := b.buf.String()
-	if b.truncated {
-		str += "\n[output truncated]"
-	}
-	return str
+	return b.Buffer.StringWithNotice("\n[output truncated]")
 }
 
 // Executor defines interface for executing shell commands locally.

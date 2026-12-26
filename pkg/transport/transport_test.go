@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,7 +22,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pion/webrtc/v3"
+	"github.com/pion/webrtc/v4"
 	"github.com/unicompute/obj1/pkg/instrumentation"
 	"github.com/unicompute/obj1/pkg/protocol"
 	"github.com/unicompute/obj1/pkg/relay"
@@ -1978,5 +1979,75 @@ func TestHandleChunkMessage_FastErrorOnRejectedFlagStart(t *testing.T) {
 	}
 	if time.Since(start) > 3*time.Second {
 		t.Fatalf("expected fast failure on 8 MiB rejected chunk, took %v", time.Since(start))
+	}
+}
+
+func TestManager_LoopbackCandidatePolicy(t *testing.T) {
+	// 1. Without a loopback TURN server, loopback host candidates must be excluded.
+	mgrRemote, err := NewManager(Config{
+		NodeID: "no-loopback",
+		TURNServers: []TURNServerConfig{
+			{URL: "turn:203.0.113.5:3478", Username: "u", Credential: "p"},
+		},
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("NewManager (remote TURN) failed: %v", err)
+	}
+	defer mgrRemote.Close()
+
+	pc, err := mgrRemote.api.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatalf("NewPeerConnection failed: %v", err)
+	}
+	defer pc.Close()
+
+	var mu sync.Mutex
+	var candidates []string
+	gatherDone := webrtc.GatheringCompletePromise(pc)
+	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
+		if c != nil {
+			mu.Lock()
+			candidates = append(candidates, c.Address)
+			mu.Unlock()
+		}
+	})
+	if _, err := pc.CreateDataChannel("probe", nil); err != nil {
+		t.Fatalf("CreateDataChannel failed: %v", err)
+	}
+	offer, err := pc.CreateOffer(nil)
+	if err != nil {
+		t.Fatalf("CreateOffer failed: %v", err)
+	}
+	if err := pc.SetLocalDescription(offer); err != nil {
+		t.Fatalf("SetLocalDescription failed: %v", err)
+	}
+	select {
+	case <-gatherDone:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for ICE gathering")
+	}
+
+	mu.Lock()
+	for _, addr := range candidates {
+		if ip := net.ParseIP(addr); ip != nil && ip.IsLoopback() {
+			t.Errorf("unexpected loopback ICE candidate gathered when no loopback TURN server is configured: %s", addr)
+		}
+	}
+	mu.Unlock()
+
+	// 2. Dynamic TURN updates toggle loopback support on demand.
+	for _, loopbackURL := range []string{
+		"turn:127.0.0.1:3478",
+		"turn:[::1]:3478",
+		"turn:localhost:3478?transport=tcp",
+	} {
+		mgrRemote.SetDynamicTURNServers([]TURNServerConfig{{URL: loopbackURL, Username: "u", Credential: "p"}})
+		if !mgrRemote.includeLoopback {
+			t.Errorf("expected includeLoopback=true for %q", loopbackURL)
+		}
+		mgrRemote.SetDynamicTURNServers([]TURNServerConfig{{URL: "turn:203.0.113.5:3478", Username: "u", Credential: "p"}})
+		if mgrRemote.includeLoopback {
+			t.Errorf("expected includeLoopback=false after replacing %q with remote TURN", loopbackURL)
+		}
 	}
 }

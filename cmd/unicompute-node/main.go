@@ -21,7 +21,6 @@ import (
 	"github.com/unicompute/obj1/pkg/node"
 	"github.com/unicompute/obj1/pkg/codeexec"
 	"github.com/unicompute/obj1/pkg/gpu"
-	"github.com/unicompute/obj1/pkg/relay"
 	"github.com/unicompute/obj1/pkg/remoteshell"
 	"github.com/unicompute/obj1/pkg/transport"
 )
@@ -41,11 +40,9 @@ func main() {
 	turnServer := flag.String("turn", "", "TURN server address (e.g., turn:relay.example.com:3478, comma-separated for multiple)")
 	turnUser := flag.String("turn-user", "", "TURN server username")
 	turnCred := flag.String("turn-cred", "", "TURN server credential / password")
-	runRelay := flag.Bool("run-relay", false, "Contribute relay bandwidth to the fleet (deprecated: use embedded/external TURN)")
 	enableCodeExecution := flag.Bool("enable-code-execution", false, "Enable Docker sandbox code execution on this worker")
 	codeAllowlist := flag.String("code-allowlist", "", "Comma-separated node IDs allowed to submit code jobs")
 	codeTimeout := flag.Int("code-timeout", 10, "Code job timeout in seconds (1-30)")
-	relayListen := flag.String("relay-listen", "0.0.0.0:22067", "Relay listen address if run-relay is enabled")
 	enableGPU := flag.Bool("enable-gpu", false, "Enable Objective 3 GPU acceleration and resource governance")
 	gpuBackend := flag.String("gpu-backend", "auto", "Preferred GPU compute backend: auto, directml, cuda")
 	gpuMemLimitMB := flag.Int("gpu-mem-limit-mb", 2048, "GPU process memory ceiling in MB")
@@ -134,23 +131,6 @@ func main() {
 		fmt.Printf(" TURN Server(s): %s\n", *turnServer)
 	}
 	fmt.Println("===================================================================")
-
-	// If runRelay is enabled, start contributor relay
-	var contributorRelay *relay.ContributorRelay
-	if *runRelay {
-		log.Println("[DEPRECATED] -run-relay is deprecated; native Pion WebRTC ICE with embedded/external TURN is preferred.")
-		var err error
-		contributorRelay, err = relay.NewContributorRelay(relay.ServerConfig{
-			ListenAddr:     *relayListen,
-			SessionTimeout: 30 * time.Second,
-		})
-		if err != nil {
-			log.Printf("[WARN] Failed to start contributor relay: %v\n", err)
-		} else {
-			defer contributorRelay.Close()
-			log.Printf("[INFO] Contributor relay running on %s\n", contributorRelay.Addr().String())
-		}
-	}
 
 	quotaBytes := *quotaGB * 1024 * 1024 * 1024
 	n, err := node.NewNode(node.NodeConfig{

@@ -4,12 +4,12 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/pion/stun"
+	"github.com/pion/stun/v3"
+	"github.com/unicompute/obj1/internal/iceurl"
 )
 
 // NATType classifies the type of NAT or direct connection.
@@ -158,64 +158,7 @@ type Classifier struct {
 
 // cleanSTUNAddr normalizes a STUN host:port address by removing URL schemes and defaulting the port if omitted.
 func cleanSTUNAddr(addr string) string {
-	addr = strings.TrimSpace(addr)
-	if addr == "" {
-		return ""
-	}
-
-	lower := strings.ToLower(addr)
-	switch {
-	case strings.HasPrefix(lower, "stun://") || strings.HasPrefix(lower, "stuns://") ||
-		strings.HasPrefix(lower, "turn://") || strings.HasPrefix(lower, "turns://"):
-		idx := strings.Index(addr, "://")
-		addr = addr[idx+3:]
-	case strings.HasPrefix(lower, "stun:") || strings.HasPrefix(lower, "stuns:") ||
-		strings.HasPrefix(lower, "turn:") || strings.HasPrefix(lower, "turns:"):
-		idx := strings.Index(addr, ":")
-		addr = addr[idx+1:]
-	}
-	addr = strings.TrimSpace(addr)
-	if addr == "" {
-		return ""
-	}
-
-	// Strip query parameters if present (e.g., ?transport=udp)
-	if idx := strings.Index(addr, "?"); idx != -1 {
-		addr = strings.TrimSpace(addr[:idx])
-		if addr == "" {
-			return ""
-		}
-	}
-
-	// 1. Check if already valid host:port
-	if host, port, err := net.SplitHostPort(addr); err == nil {
-		return net.JoinHostPort(host, port)
-	}
-
-	// 2. Bracketed IPv6 without port: [2001:db8::1] or [::1]
-	if strings.HasPrefix(addr, "[") && strings.HasSuffix(addr, "]") {
-		inner := addr[1 : len(addr)-1]
-		return net.JoinHostPort(inner, "3478")
-	}
-
-	// 3. Unbracketed IPv6 without port: 2001:db8::1 or ::1
-	if ip := net.ParseIP(addr); ip != nil {
-		return net.JoinHostPort(addr, "3478")
-	}
-
-	// 4. Unbracketed IPv6 with port: 2001:db8::1:19302
-	if lastColon := strings.LastIndex(addr, ":"); lastColon != -1 {
-		possibleIP := addr[:lastColon]
-		possiblePort := addr[lastColon+1:]
-		if ip := net.ParseIP(possibleIP); ip != nil && strings.Contains(possibleIP, ":") {
-			if _, err := strconv.Atoi(possiblePort); err == nil {
-				return net.JoinHostPort(possibleIP, possiblePort)
-			}
-		}
-	}
-
-	// 5. Hostname or IPv4 without port: stun.l.google.com or 127.0.0.1
-	return net.JoinHostPort(addr, "3478")
+	return iceurl.CleanHostPort(addr, "3478")
 }
 
 // NewClassifier creates a new NAT classifier.

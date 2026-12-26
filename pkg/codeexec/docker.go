@@ -7,13 +7,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
+
+	"github.com/unicompute/obj1/internal/capbuf"
 )
 
 // Config controls the sandbox limits. Use conservative defaults for code from
@@ -140,8 +140,8 @@ func (e *DockerExecutor) Execute(parent context.Context, req Request) Response {
 	args := e.buildDockerArgsForLang(req.Language, containerName, absDir, image, command)
 	cmd := exec.CommandContext(jobCtx, "docker", args...)
 	cmd.Stdin = strings.NewReader(req.Stdin)
-	stdout := newCappedBuffer(MaxOutputBytes)
-	stderr := newCappedBuffer(MaxOutputBytes)
+	stdout := capbuf.New(MaxOutputBytes)
+	stderr := capbuf.New(MaxOutputBytes)
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 
@@ -234,45 +234,6 @@ func languageRuntime(language string) (sourceName, image, command string) {
 	}
 }
 
-type cappedBuffer struct {
-	mu        sync.Mutex
-	buf       bytes.Buffer
-	limit     int
-	truncated bool
-}
-
-func newCappedBuffer(limit int) *cappedBuffer { return &cappedBuffer{limit: limit} }
-
-// Write keeps only the first limit bytes while reporting the entire input as
-// consumed, so a noisy program cannot grow the worker process's output buffers.
-func (b *cappedBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	remaining := b.limit - b.buf.Len()
-	if remaining > 0 {
-		if remaining > len(p) {
-			remaining = len(p)
-		}
-		_, _ = b.buf.Write(p[:remaining])
-	}
-	if len(p) > remaining {
-		b.truncated = true
-	}
-	return len(p), nil
-}
-
-func (b *cappedBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
-func (b *cappedBuffer) Truncated() bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.truncated
-}
-
 // CheckDocker reports whether the Docker CLI can reach a Docker daemon.
 func CheckDocker(ctx context.Context) error {
 	cmd := exec.CommandContext(ctx, "docker", "version", "--format", "{{.Server.Version}}")
@@ -288,6 +249,3 @@ func CheckDocker(ctx context.Context) error {
 	}
 	return nil
 }
-
-// Ensure this implementation obeys io.Writer's conventional contract.
-var _ io.Writer = (*cappedBuffer)(nil)
