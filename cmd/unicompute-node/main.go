@@ -3,8 +3,10 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -12,8 +14,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -25,10 +27,114 @@ import (
 	"github.com/unicompute/obj1/pkg/transport"
 )
 
+const (
+	maxPingPayloadBytes = 64
+	maxPingsPerSec      = 2
+	pendingPingTTL      = 60 * time.Second
+)
+
+type pendingPing struct {
+	peerID string
+	sentAt time.Time
+}
+
+type peerPingRate struct {
+	windowStart time.Time
+	count       int
+}
+
+type pingTracker struct {
+	mu           sync.Mutex
+	pendingPings map[string]pendingPing
+	rateByPeer   map[string]peerPingRate
+}
+
+func newPingTracker() *pingTracker {
+	return &pingTracker{
+		pendingPings: make(map[string]pendingPing),
+		rateByPeer:   make(map[string]peerPingRate),
+	}
+}
+
+func (p *pingTracker) newPing(peerID string) (string, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	pingID := hex.EncodeToString(raw[:])
+	now := time.Now()
+	p.mu.Lock()
+	for id, entry := range p.pendingPings {
+		if now.Sub(entry.sentAt) > pendingPingTTL {
+			delete(p.pendingPings, id)
+		}
+	}
+	p.pendingPings[pingID] = pendingPing{peerID: peerID, sentAt: now}
+	p.mu.Unlock()
+	return pingID, nil
+}
+
+func (p *pingTracker) cancelPing(pingID string) {
+	p.mu.Lock()
+	delete(p.pendingPings, pingID)
+	p.mu.Unlock()
+}
+
+func (p *pingTracker) allowIncomingPing(peerID, payload string, now time.Time) bool {
+	if len(payload) == 0 || len(payload) > maxPingPayloadBytes {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.rateByPeer) > 256 {
+		for k, v := range p.rateByPeer {
+			if now.Sub(v.windowStart) >= 5*time.Second {
+				delete(p.rateByPeer, k)
+			}
+		}
+	}
+	st := p.rateByPeer[peerID]
+	if st.windowStart.IsZero() || now.Sub(st.windowStart) >= time.Second {
+		p.rateByPeer[peerID] = peerPingRate{windowStart: now, count: 1}
+		return true
+	}
+	if st.count >= maxPingsPerSec {
+		return false
+	}
+	st.count++
+	p.rateByPeer[peerID] = st
+	return true
+}
+
+func (p *pingTracker) completePong(peerID, pingID string) (time.Duration, bool) {
+	if len(pingID) == 0 || len(pingID) > maxPingPayloadBytes {
+		return 0, false
+	}
+	p.mu.Lock()
+	entry, ok := p.pendingPings[pingID]
+	if !ok || entry.peerID != peerID {
+		p.mu.Unlock()
+		return 0, false
+	}
+	delete(p.pendingPings, pingID)
+	p.mu.Unlock()
+	rtt := time.Since(entry.sentAt)
+	if rtt > pendingPingTTL {
+		return 0, false
+	}
+	return rtt, true
+}
+
 func main() {
+	if err := run(); err != nil {
+		log.Fatalf("[FATAL] %v", err)
+	}
+}
+
+func run() error {
 	nodeID := flag.String("id", "", "Unique node identifier (default: generated UUID)")
 	poolID := flag.String("pool", "default-pool", "Storage pool identifier")
-	storageDir := flag.String("storage", "", "Storage directory for chunk blobs (default: ./unicompute_data)")
+	storageDir := flag.String("storage", "", "Storage directory for chunk blobs (default: ~/.unicompute/storage/<id>)")
 	quotaGB := flag.Int64("quota-gb", 10, "Contributed storage quota in GiB")
 	signalingURL := flag.String("signaling", "ws://127.0.0.1:8080/ws", "Coordinator signaling WebSocket URL")
 	authToken := flag.String("auth-token", os.Getenv("UNICOMPUTE_AUTH_TOKEN"), "Coordinator signaling authentication token")
@@ -38,7 +144,7 @@ func main() {
 	allowBlobFetch := flag.Bool("allow-blob-fetch", true, "Allow connected peers to fetch blobs from this node")
 	blobAllowlist := flag.String("blob-allowlist", "", "Comma-separated peer IDs allowed to fetch blobs when -allow-blob-fetch is false")
 	stunServer := flag.String("stun", "stun.l.google.com:19302", "STUN server address (comma-separated for multiple)")
-	stunServer6 := flag.String("stun6", "", "IPv6 STUN server address (comma-separated for multiple)")
+	stunServer6 := flag.String("stun6", "stun.l.google.com:19302", "IPv6 STUN server address (comma-separated for multiple)")
 	turnServer := flag.String("turn", "", "TURN server address (e.g., turn:relay.example.com:3478, comma-separated for multiple)")
 	turnUser := flag.String("turn-user", "", "TURN server username")
 	turnCred := flag.String("turn-cred", "", "TURN server credential / password")
@@ -53,11 +159,11 @@ func main() {
 
 	flag.Parse()
 	if *codeTimeout < 1 || *codeTimeout > codeexec.MaxTimeoutSeconds {
-		log.Fatalf("-code-timeout must be between 1 and %d seconds", codeexec.MaxTimeoutSeconds)
+		return fmt.Errorf("-code-timeout must be between 1 and %d seconds", codeexec.MaxTimeoutSeconds)
 	}
 
 	if *enableRemoteShell && strings.TrimSpace(*shellAllowlist) == "" {
-		log.Fatalf("[FATAL] -enable-remote-shell is true but -shell-allowlist is empty; remote shell startup refused for security")
+		return errors.New("-enable-remote-shell is true but -shell-allowlist is empty; remote shell startup refused for security")
 	}
 
 	var shellList []string
@@ -162,8 +268,22 @@ func main() {
 		BlobFetchAllowlist:              blobAllow,
 	})
 	if err != nil {
-		log.Fatalf("[FATAL] Failed to initialize node: %v\n", err)
+		return fmt.Errorf("failed to initialize node: %w", err)
 	}
+	reapOnShutdown := false
+	defer func() {
+		n.Close()
+		if reapOnShutdown {
+			cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancelCleanup()
+			if reapErr := codeexec.ReapOrphanedContainers(cleanupCtx); reapErr != nil {
+				log.Printf("[WARN] Failed to reap orphaned codeexec containers on shutdown: %v", reapErr)
+			}
+		}
+	}()
+	n.SetOnGPUPreempt(func(jobID, reason string) {
+		fmt.Printf("\n[GPU] Job %s preempted: %s\n> ", jobID, reason)
+	})
 	if *enableCodeExecution {
 		var allowedPeers []string
 		for peerID := range strings.SplitSeq(*codeAllowlist, ",") {
@@ -172,14 +292,20 @@ func main() {
 			}
 		}
 		if len(allowedPeers) == 0 {
-			log.Fatalf("-enable-code-execution requires -code-allowlist with one or more trusted peer IDs")
+			return errors.New("-enable-code-execution requires -code-allowlist with one or more trusted peer IDs")
 		}
 		dockerCtx, cancelDocker := context.WithTimeout(context.Background(), 5*time.Second)
 		dockerErr := codeexec.CheckDocker(dockerCtx)
 		cancelDocker()
 		if dockerErr != nil {
-			log.Fatalf("code execution requested but Docker is unavailable: %v", dockerErr)
+			return fmt.Errorf("code execution requested but Docker is unavailable: %w", dockerErr)
 		}
+		reapCtx, cancelReap := context.WithTimeout(context.Background(), 10*time.Second)
+		if reapErr := codeexec.ReapOrphanedContainers(reapCtx); reapErr != nil {
+			log.Printf("[WARN] Failed to reap orphaned codeexec containers: %v", reapErr)
+		}
+		cancelReap()
+		reapOnShutdown = true
 		n.SetCodeExecutor(codeexec.NewDockerExecutor(codeexec.Config{
 			DefaultTimeout: time.Duration(*codeTimeout) * time.Second,
 			MaxTimeout:     time.Duration(codeexec.MaxTimeoutSeconds) * time.Second,
@@ -214,7 +340,6 @@ func main() {
 				prof.DeviceName, prof.Vendor, prof.TotalVRAMBytes/(1024*1024), prof.DirectMLSupported, prof.CUDASupported)
 		}
 	}
-	defer n.Close()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -241,29 +366,28 @@ func main() {
 	}
 
 	// Event hooks
+	pings := newPingTracker()
+
 	n.SetOnChunkReceived(func(peerID, chunkID string, size int64) {
 		fmt.Printf("\n[EVENT] Chunk %s (%d bytes) received from peer %s and stored\n> ", chunkID, size, peerID)
 	})
 
 	n.SetOnStreamMessage(func(peerID string, data []byte) {
 		msgStr := string(data)
-		if after, ok := strings.CutPrefix(msgStr, "__PING__:"); ok {
-			ts := after
-			_ = n.SendStream(peerID, []byte("__PONG__:"+ts))
+		if pingID, ok := strings.CutPrefix(msgStr, "__PING__:"); ok {
+			if !pings.allowIncomingPing(peerID, pingID, time.Now()) {
+				return
+			}
+			_ = n.SendStream(peerID, []byte("__PONG__:"+pingID))
 			return
 		}
-		if after, ok := strings.CutPrefix(msgStr, "__PONG__:"); ok {
-			tsStr := after
-			parts := strings.Split(tsStr, ":")
-			if len(parts) > 0 {
-				if tsNano, err := strconv.ParseInt(parts[0], 10, 64); err == nil {
-					rtt := time.Duration(time.Now().UnixNano() - tsNano)
-					n.RecordPeerRTT(peerID, rtt)
-					fmt.Printf("\n[PONG] Reply from %s: RTT=%.2fms\n> ", peerID, float64(rtt)/float64(time.Millisecond))
-					return
-				}
+		if pingID, ok := strings.CutPrefix(msgStr, "__PONG__:"); ok {
+			rtt, valid := pings.completePong(peerID, pingID)
+			if !valid {
+				return
 			}
-			fmt.Printf("\n[PONG] Reply from %s: Pong received!\n> ", peerID)
+			n.RecordPeerRTT(peerID, rtt)
+			fmt.Printf("\n[PONG] Reply from %s: RTT=%.2fms\n> ", peerID, float64(rtt)/float64(time.Millisecond))
 			return
 		}
 		fmt.Printf("\n[STREAM] Message from %s: %s\n> ", peerID, msgStr)
@@ -322,6 +446,7 @@ func main() {
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
 
 	go func() {
 		scanner := bufio.NewScanner(os.Stdin)
@@ -331,8 +456,34 @@ func main() {
 				fmt.Print("> ")
 				continue
 			}
-			parts := splitConsoleArgs(line)
-			cmd := strings.ToLower(parts[0])
+			cmdHead, _, headErr := splitCommandAndRemainder(line, 1)
+			if headErr != nil {
+				fmt.Printf("Invalid command syntax: %v\n> ", headErr)
+				continue
+			}
+			if len(cmdHead) == 0 {
+				fmt.Print("> ")
+				continue
+			}
+			cmd := strings.ToLower(cmdHead[0])
+
+			var parts []string
+			var remainder string
+			if cmd == "exec" || cmd == "shell" || cmd == "stream" {
+				var parseErr error
+				parts, remainder, parseErr = splitCommandAndRemainder(line, 2)
+				if parseErr != nil {
+					fmt.Printf("Invalid command syntax: %v\n> ", parseErr)
+					continue
+				}
+			} else {
+				var parseErr error
+				parts, parseErr = splitConsoleArgs(line)
+				if parseErr != nil {
+					fmt.Printf("Invalid command syntax: %v\n> ", parseErr)
+					continue
+				}
+			}
 
 			switch cmd {
 			case "help":
@@ -422,9 +573,13 @@ func main() {
 					break
 				}
 				peerID := parts[1]
-				nowNano := fmt.Sprintf("%d", time.Now().UnixNano())
-				pingID := uuid.New().String()[:8]
-				if err := n.SendStream(peerID, fmt.Appendf(nil, "__PING__:%s:%s", nowNano, pingID)); err != nil {
+				pingID, pingErr := pings.newPing(peerID)
+				if pingErr != nil {
+					fmt.Printf("Ping failed: %v\n", pingErr)
+					break
+				}
+				if err := n.SendStream(peerID, []byte("__PING__:"+pingID)); err != nil {
+					pings.cancelPing(pingID)
 					fmt.Printf("Ping failed: %v (are you connected? type 'connect %s')\n", err, peerID)
 				} else {
 					fmt.Printf("Ping sent to %s...\n", peerID)
@@ -586,13 +741,12 @@ func main() {
 					fmt.Printf("Transferred blob %s to %s in %v\n", blobID, peerID, time.Since(start))
 				}
 			case "stream":
-				if len(parts) < 3 {
+				if len(parts) < 2 || remainder == "" {
 					fmt.Println("Usage: stream <peerID> <message...>")
 					break
 				}
 				peerID := parts[1]
-				msg := strings.Join(parts[2:], " ")
-				if err := n.SendStream(peerID, []byte(msg)); err != nil {
+				if err := n.SendStream(peerID, []byte(remainder)); err != nil {
 					fmt.Printf("Stream error: %v\n", err)
 				} else {
 					fmt.Printf("Stream message sent to %s\n", peerID)
@@ -608,14 +762,14 @@ func main() {
 						rep.NATType, rep.IsBehindCGNAT, rep.HolePunchFeasible, rep.PublicIPv4, rep.PublicIPv6)
 				}
 			case "exec", "shell":
-				if len(parts) < 3 {
+				if len(parts) < 2 || remainder == "" {
 					fmt.Println("Usage: exec <peerID|all> <command...>")
 					fmt.Println("Example: exec node-a1b2 whoami")
 					fmt.Println("Example: exec all Get-Process")
 					break
 				}
 				targetPeer := parts[1]
-				commandStr := strings.Join(parts[2:], " ")
+				commandStr := remainder
 
 				if targetPeer == "all" {
 					activePeers := n.GetConnectedPeers()
@@ -921,11 +1075,17 @@ func main() {
 		if err := scanner.Err(); err != nil {
 			log.Printf("[WARN] Console input error: %v", err)
 		}
+		cancel()
+		select {
+		case sigCh <- os.Interrupt:
+		default:
+		}
 	}()
 
 	<-sigCh
 
 	log.Println("[INFO] Shutting down UniCompute node gracefully...")
+	return nil
 }
 
 func handleGetBlob(n *node.Node, blobID string, destFile string) {

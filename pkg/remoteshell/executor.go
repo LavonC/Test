@@ -64,10 +64,7 @@ func (e *SystemExecutor) Execute(ctx context.Context, req ShellRequest) ShellRes
 		}
 	}
 
-	timeoutMs := req.TimeoutMs
-	if timeoutMs <= 0 {
-		timeoutMs = 30000 // default 30-second timeout
-	}
+	timeoutMs := clampShellTimeout(req.TimeoutMs)
 
 	execCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMs)*time.Millisecond)
 	defer cancel()
@@ -114,6 +111,16 @@ func (e *SystemExecutor) Execute(ctx context.Context, req ShellRequest) ShellRes
 	}
 
 	return resp
+}
+
+func clampShellTimeout(timeoutMs int64) int64 {
+	if timeoutMs <= 0 {
+		return 30000 // default 30-second timeout
+	}
+	if timeoutMs > MaxShellTimeoutMs {
+		return MaxShellTimeoutMs
+	}
+	return timeoutMs
 }
 
 // buildCommand selects the appropriate interpreter based on OS and requested shell type.

@@ -356,3 +356,87 @@ func TestSystemExecutor_ChildProcessKilledOnTimeout(t *testing.T) {
 	}
 	t.Fatalf("orphaned child process PID %d survived shell timeout", childPID)
 }
+
+func TestDecodeRequest_Limits(t *testing.T) {
+	t.Run("reject oversized frame", func(t *testing.T) {
+		wire, err := EncodeRequest(ShellRequest{
+			ExecID:  "exec-oversize",
+			Command: strings.Repeat("a", MaxShellRequestBytes),
+		})
+		if err != nil {
+			t.Fatalf("EncodeRequest failed: %v", err)
+		}
+		if len(wire) <= MaxShellRequestBytes {
+			t.Fatalf("expected encoded frame > %d bytes, got %d", MaxShellRequestBytes, len(wire))
+		}
+		if _, err := DecodeRequest(wire); err == nil {
+			t.Fatal("expected oversized request frame to be rejected")
+		}
+	})
+
+	t.Run("reject empty exec_id", func(t *testing.T) {
+		wire, err := EncodeRequest(ShellRequest{ExecID: "   ", Command: "whoami"})
+		if err != nil {
+			t.Fatalf("EncodeRequest failed: %v", err)
+		}
+		if _, err := DecodeRequest(wire); err == nil {
+			t.Fatal("expected empty exec_id to be rejected")
+		}
+	})
+
+	t.Run("reject oversized exec_id", func(t *testing.T) {
+		wire, err := EncodeRequest(ShellRequest{
+			ExecID:  strings.Repeat("x", MaxExecIDLen+1),
+			Command: "whoami",
+		})
+		if err != nil {
+			t.Fatalf("EncodeRequest failed: %v", err)
+		}
+		if _, err := DecodeRequest(wire); err == nil {
+			t.Fatal("expected oversized exec_id to be rejected")
+		}
+	})
+
+	t.Run("reject empty command", func(t *testing.T) {
+		wire, err := EncodeRequest(ShellRequest{ExecID: "exec-empty-cmd", Command: "  "})
+		if err != nil {
+			t.Fatalf("EncodeRequest failed: %v", err)
+		}
+		if _, err := DecodeRequest(wire); err == nil {
+			t.Fatal("expected empty command to be rejected")
+		}
+	})
+
+	t.Run("accept boundary exec_id", func(t *testing.T) {
+		wire, err := EncodeRequest(ShellRequest{
+			ExecID:  strings.Repeat("x", MaxExecIDLen),
+			Command: "whoami",
+		})
+		if err != nil {
+			t.Fatalf("EncodeRequest failed: %v", err)
+		}
+		if _, err := DecodeRequest(wire); err != nil {
+			t.Fatalf("expected boundary exec_id (%d bytes) to succeed, got: %v", MaxExecIDLen, err)
+		}
+	})
+}
+
+func TestClampShellTimeout(t *testing.T) {
+	cases := []struct {
+		in   int64
+		want int64
+	}{
+		{-100, 30000},
+		{0, 30000},
+		{500, 500},
+		{30000, 30000},
+		{MaxShellTimeoutMs, MaxShellTimeoutMs},
+		{MaxShellTimeoutMs + 1, MaxShellTimeoutMs},
+		{999999, MaxShellTimeoutMs},
+	}
+	for _, tc := range cases {
+		if got := clampShellTimeout(tc.in); got != tc.want {
+			t.Errorf("clampShellTimeout(%d) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+}

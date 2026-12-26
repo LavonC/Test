@@ -31,7 +31,10 @@ import (
 	"github.com/unicompute/obj1/pkg/transport"
 )
 
-const DefaultMaxUnsolicitedChunkBytesPerPeer int64 = 64 * 1024 * 1024 // 64 MiB cap per peer
+const (
+	DefaultMaxUnsolicitedChunkBytesPerPeer int64 = 64 * 1024 * 1024 // 64 MiB cap per peer
+	maxIncomingJobSlots                          = 8
+)
 
 var _ Substrate = (*Node)(nil)
 
@@ -94,6 +97,7 @@ type Node struct {
 	pendingCode       map[string]pendingCodeResult
 	pendingExecsMu    sync.Mutex
 	pendingExecs      map[string]pendingShellResult
+	incomingJobSlots  chan struct{}
 	gpuManager        *gpu.Manager
 
 	started bool
@@ -162,6 +166,7 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		codeAllowedPeers:  make(map[string]struct{}),
 		pendingCode:       make(map[string]pendingCodeResult),
 		pendingExecs:      make(map[string]pendingShellResult),
+		incomingJobSlots:  make(chan struct{}, maxIncomingJobSlots),
 		ctx:               ctx,
 		cancel:            cancel,
 	}
@@ -655,52 +660,36 @@ func (n *Node) handleInternalStreamMessage(peerID string, data []byte) bool {
 			return true
 		}
 
+		n.mu.RLock()
+		enabled := n.cfg.EnableRemoteShell
+		_, inAllowlist := n.shellAllowedPeers[peerID]
+		_, wildcard := n.shellAllowedPeers["*"]
+		exec := n.shellExecutor
+		execCtx := n.ctx
+		n.mu.RUnlock()
+
+		if !enabled {
+			n.sendShellErrorResponse(peerID, req.ExecID, "remote shell disabled on this node")
+			return true
+		}
+		if !inAllowlist && !wildcard {
+			n.sendShellErrorResponse(peerID, req.ExecID, "peer not in shell allowlist")
+			return true
+		}
+		if exec == nil {
+			n.sendShellErrorResponse(peerID, req.ExecID, "remote shell disabled on this node")
+			return true
+		}
+
+		select {
+		case n.incomingJobSlots <- struct{}{}:
+		default:
+			n.sendShellErrorResponse(peerID, req.ExecID, "worker overloaded: too many concurrent jobs")
+			return true
+		}
+
 		go func() {
-			n.mu.RLock()
-			enabled := n.cfg.EnableRemoteShell
-			_, inAllowlist := n.shellAllowedPeers[peerID]
-			_, wildcard := n.shellAllowedPeers["*"]
-			exec := n.shellExecutor
-			n.mu.RUnlock()
-
-			if !enabled {
-				errResp := remoteshell.ShellResponse{
-					ExecID:   req.ExecID,
-					ExitCode: -1,
-					Error:    "remote shell disabled on this node",
-				}
-				if respBytes, err := remoteshell.EncodeResponse(errResp); err == nil {
-					if sendErr := n.SendStream(peerID, respBytes); sendErr != nil {
-						log.Printf("[WARN] SendStream shell disabled response to %s failed: %v", peerID, sendErr)
-					}
-				}
-				return
-			}
-
-			if !inAllowlist && !wildcard {
-				errResp := remoteshell.ShellResponse{
-					ExecID:   req.ExecID,
-					ExitCode: -1,
-					Error:    "peer not in shell allowlist",
-				}
-				if respBytes, err := remoteshell.EncodeResponse(errResp); err == nil {
-					if sendErr := n.SendStream(peerID, respBytes); sendErr != nil {
-						log.Printf("[WARN] SendStream shell allowlist rejection to %s failed: %v", peerID, sendErr)
-					}
-				}
-				return
-			}
-
-			if exec == nil {
-				n.mu.Lock()
-				if n.shellExecutor == nil {
-					n.shellExecutor = remoteshell.NewSystemExecutor()
-				}
-				exec = n.shellExecutor
-				n.mu.Unlock()
-			}
-
-			execCtx := n.ctx
+			defer func() { <-n.incomingJobSlots }()
 			if execCtx == nil {
 				execCtx = context.Background()
 			}
@@ -743,6 +732,22 @@ func (n *Node) handleInternalStreamMessage(peerID string, data []byte) bool {
 	}
 
 	return false
+}
+
+func (n *Node) sendShellErrorResponse(peerID, execID, errMsg string) {
+	errResp := remoteshell.ShellResponse{
+		ExecID:   execID,
+		ExitCode: -1,
+		Error:    errMsg,
+	}
+	respBytes, err := remoteshell.EncodeResponse(errResp)
+	if err != nil {
+		log.Printf("[WARN] EncodeResponse shell error for %s failed: %v", peerID, err)
+		return
+	}
+	if sendErr := n.SendStream(peerID, respBytes); sendErr != nil {
+		log.Printf("[WARN] SendStream shell response to %s failed: %v", peerID, sendErr)
+	}
 }
 
 // SetShellExecutor configures a custom shell executor for handling remote command execution.

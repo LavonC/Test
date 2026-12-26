@@ -1776,3 +1776,110 @@ func TestNode_ReconnectSignalingWithTURN_NoDeadlock(t *testing.T) {
 		t.Fatalf("expected ReconnectSignaling to populate DynamicTURNServers immediately, got %+v", got)
 	}
 }
+
+type blockingCodeExecutor struct {
+	started atomic.Int32
+	release chan struct{}
+}
+
+func (e *blockingCodeExecutor) Execute(ctx context.Context, req codeexec.Request) codeexec.Response {
+	e.started.Add(1)
+	select {
+	case <-e.release:
+	case <-ctx.Done():
+	}
+	return codeexec.Response{JobID: req.JobID, Language: req.Language, ExitCode: 0}
+}
+
+func TestNode_IncomingJobSlotsBounded(t *testing.T) {
+	n, err := NewNode(NodeConfig{
+		NodeID:            "bounded-worker",
+		PoolID:            "pool-bounded",
+		StorageDir:        t.TempDir(),
+		StorageQuota:      10 * 1024 * 1024,
+		EnableRemoteShell: true,
+		ShellAllowlist:    []string{"allowed-peer"},
+	})
+	if err != nil {
+		t.Fatalf("NewNode failed: %v", err)
+	}
+	defer n.Close()
+
+	if cap(n.incomingJobSlots) != maxIncomingJobSlots {
+		t.Fatalf("expected incomingJobSlots cap %d, got %d", maxIncomingJobSlots, cap(n.incomingJobSlots))
+	}
+
+	exec := &blockingCodeExecutor{release: make(chan struct{})}
+	n.SetCodeExecutor(exec, "allowed-peer")
+
+	// Denied peer must not consume a job slot.
+	deniedCode, err := codeexec.EncodeRequest(codeexec.Request{
+		JobID: "denied-code", Language: "python", Source: "print(1)",
+	})
+	if err != nil {
+		t.Fatalf("EncodeRequest failed: %v", err)
+	}
+	n.handleCodeStreamMessage("untrusted-peer", deniedCode)
+	if len(n.incomingJobSlots) != 0 {
+		t.Fatalf("expected denied code request not to consume a slot, got %d", len(n.incomingJobSlots))
+	}
+	deniedShell, err := remoteshell.EncodeRequest(remoteshell.ShellRequest{
+		ExecID: "denied-shell", Command: "echo nope",
+	})
+	if err != nil {
+		t.Fatalf("EncodeRequest shell failed: %v", err)
+	}
+	n.handleInternalStreamMessage("untrusted-peer", deniedShell)
+	if len(n.incomingJobSlots) != 0 {
+		t.Fatalf("expected denied shell request not to consume a slot, got %d", len(n.incomingJobSlots))
+	}
+
+	// Fill all incomingJobSlots.
+	for i := range maxIncomingJobSlots {
+		wire, err := codeexec.EncodeRequest(codeexec.Request{
+			JobID: "fill-" + string(rune('a'+i)), Language: "python", Source: "print(1)",
+		})
+		if err != nil {
+			t.Fatalf("EncodeRequest failed: %v", err)
+		}
+		n.handleCodeStreamMessage("allowed-peer", wire)
+	}
+	if len(n.incomingJobSlots) != maxIncomingJobSlots {
+		t.Fatalf("expected %d occupied slots, got %d", maxIncomingJobSlots, len(n.incomingJobSlots))
+	}
+
+	// Extra code and shell requests while full must not execute.
+	overflowCode, err := codeexec.EncodeRequest(codeexec.Request{
+		JobID: "overflow-code", Language: "python", Source: "print(2)",
+	})
+	if err != nil {
+		t.Fatalf("EncodeRequest failed: %v", err)
+	}
+	n.handleCodeStreamMessage("allowed-peer", overflowCode)
+
+	overflowShell, err := remoteshell.EncodeRequest(remoteshell.ShellRequest{
+		ExecID: "overflow-shell", Command: "echo overflow",
+	})
+	if err != nil {
+		t.Fatalf("EncodeRequest failed: %v", err)
+	}
+	n.handleInternalStreamMessage("allowed-peer", overflowShell)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for exec.started.Load() < maxIncomingJobSlots && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := exec.started.Load(); got != maxIncomingJobSlots {
+		t.Fatalf("expected exactly %d started jobs, got %d", maxIncomingJobSlots, got)
+	}
+
+	close(exec.release)
+	deadline = time.Now().Add(2 * time.Second)
+	for len(n.incomingJobSlots) != 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(n.incomingJobSlots) != 0 {
+		t.Fatalf("expected all slots to be released, got %d still held", len(n.incomingJobSlots))
+	}
+}

@@ -127,37 +127,42 @@ func (n *Node) handleCodeStreamMessage(peerID string, data []byte) bool {
 		return true
 	}
 
-	go func() {
-		n.mu.RLock()
-		executor := n.codeExecutor
-		_, allowed := n.codeAllowedPeers[peerID]
-		if _, wildcard := n.codeAllowedPeers["*"]; wildcard {
-			allowed = true
-		}
-		n.mu.RUnlock()
+	n.mu.RLock()
+	executor := n.codeExecutor
+	_, allowed := n.codeAllowedPeers[peerID]
+	if _, wildcard := n.codeAllowedPeers["*"]; wildcard {
+		allowed = true
+	}
+	execCtx := n.ctx
+	n.mu.RUnlock()
 
-		resp := codeexec.Response{
-			JobID:    req.JobID,
-			Language: req.Language,
-			ExitCode: -1,
+	if executor == nil {
+		n.sendCodeErrorResponse(peerID, req.JobID, req.Language, "remote code execution is disabled on this worker")
+		return true
+	}
+	if !allowed {
+		n.sendCodeErrorResponse(peerID, req.JobID, req.Language, "submitting peer is not in this worker's code execution allowlist")
+		return true
+	}
+
+	select {
+	case n.incomingJobSlots <- struct{}{}:
+	default:
+		n.sendCodeErrorResponse(peerID, req.JobID, req.Language, "worker overloaded: too many concurrent jobs")
+		return true
+	}
+
+	go func() {
+		defer func() { <-n.incomingJobSlots }()
+		if execCtx == nil {
+			execCtx = context.Background()
 		}
-		switch {
-		case executor == nil:
-			resp.Error = "remote code execution is disabled on this worker"
-		case !allowed:
-			resp.Error = "submitting peer is not in this worker's code execution allowlist"
-		default:
-			execCtx := n.ctx
-			if execCtx == nil {
-				execCtx = context.Background()
-			}
-			resp = executor.Execute(execCtx, req)
-			if resp.JobID == "" {
-				resp.JobID = req.JobID
-			}
-			if resp.Language == "" {
-				resp.Language = req.Language
-			}
+		resp := executor.Execute(execCtx, req)
+		if resp.JobID == "" {
+			resp.JobID = req.JobID
+		}
+		if resp.Language == "" {
+			resp.Language = req.Language
 		}
 
 		wireResp, encodeErr := codeexec.EncodeResponse(resp)
@@ -176,6 +181,22 @@ func (n *Node) handleCodeStreamMessage(peerID string, data []byte) bool {
 		}
 	}()
 	return true
+}
+
+func (n *Node) sendCodeErrorResponse(peerID, jobID, language, errMsg string) {
+	wireResp, encodeErr := codeexec.EncodeResponse(codeexec.Response{
+		JobID:    jobID,
+		Language: language,
+		ExitCode: -1,
+		Error:    errMsg,
+	})
+	if encodeErr != nil {
+		log.Printf("[WARN] EncodeResponse code error for %s failed: %v", peerID, encodeErr)
+		return
+	}
+	if sendErr := n.SendStream(peerID, wireResp); sendErr != nil {
+		log.Printf("[WARN] SendStream code response to %s failed: %v", peerID, sendErr)
+	}
 }
 
 // ExecuteCodeLocal runs a code job locally on this node's executor if enabled.

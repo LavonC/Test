@@ -14,6 +14,9 @@ const (
 	PrefixShellResp = "__SHELL_RESP__:"
 
 	MaxWireShellPayloadBytes = 60*1024 - 1 // Stay strictly below 60 KiB (< Pion's 64 KiB SCTP limit)
+	MaxShellRequestBytes     = 32 * 1024
+	MaxExecIDLen             = 128
+	MaxShellTimeoutMs        = 60000
 )
 
 // ShellType specifies which interpreter to invoke.
@@ -58,6 +61,9 @@ func EncodeRequest(req ShellRequest) ([]byte, error) {
 
 // DecodeRequest deserializes a ShellRequest from wire format.
 func DecodeRequest(data []byte) (ShellRequest, error) {
+	if len(data) > MaxShellRequestBytes {
+		return ShellRequest{}, fmt.Errorf("shell request frame exceeds %d bytes", MaxShellRequestBytes)
+	}
 	str := string(data)
 	if !strings.HasPrefix(str, PrefixShellReq) {
 		return ShellRequest{}, fmt.Errorf("invalid shell request prefix")
@@ -66,6 +72,15 @@ func DecodeRequest(data []byte) (ShellRequest, error) {
 	var req ShellRequest
 	if err := json.Unmarshal([]byte(payload), &req); err != nil {
 		return ShellRequest{}, fmt.Errorf("failed to unmarshal shell request: %w", err)
+	}
+	if strings.TrimSpace(req.ExecID) == "" {
+		return ShellRequest{}, fmt.Errorf("shell request exec_id is required")
+	}
+	if len(req.ExecID) > MaxExecIDLen {
+		return ShellRequest{}, fmt.Errorf("shell request exec_id exceeds %d bytes", MaxExecIDLen)
+	}
+	if strings.TrimSpace(req.Command) == "" {
+		return ShellRequest{}, fmt.Errorf("shell request command is required")
 	}
 	return req, nil
 }

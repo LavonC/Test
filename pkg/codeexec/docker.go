@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +17,8 @@ import (
 	"github.com/unicompute/obj1/internal/capbuf"
 )
 
+const managedContainerLabel = "unicompute.managed=true"
+
 // Config controls the sandbox limits. Use conservative defaults for code from
 // other peers; increase these only for a fleet you trust.
 type Config struct {
@@ -24,6 +27,13 @@ type Config struct {
 	MaxConcurrent  int
 	MemoryLimit    string
 	CPULimit       string
+	// Images optionally overrides the default container image per language
+	// (keys: "c", "cpp", "python"), e.g. to pin immutable @sha256:... digests.
+	Images map[string]string
+	// WorkBaseDir is the parent directory for per-job bind-mounted source dirs.
+	// When unset, it defaults to <UserCacheDir>/unicompute/sandbox_work (falling
+	// back to <os.TempDir()>/unicompute-sandbox-work) created with 0700 perms.
+	WorkBaseDir string
 }
 
 // DockerExecutor runs code in short-lived Linux containers managed by Docker.
@@ -45,13 +55,51 @@ func NewDockerExecutor(cfg Config) *DockerExecutor {
 	if cfg.MaxConcurrent <= 0 {
 		cfg.MaxConcurrent = 2
 	}
-	if cfg.MemoryLimit == "" {
-		cfg.MemoryLimit = "256m"
-	}
 	if cfg.CPULimit == "" {
 		cfg.CPULimit = "1.0"
 	}
+	if len(cfg.Images) > 0 {
+		normalized := make(map[string]string, len(cfg.Images))
+		for k, v := range cfg.Images {
+			key := strings.ToLower(strings.TrimSpace(k))
+			val := strings.TrimSpace(v)
+			if key != "" && val != "" {
+				normalized[key] = val
+			}
+		}
+		cfg.Images = normalized
+	} else {
+		cfg.Images = nil
+	}
 	return &DockerExecutor{cfg: cfg, slots: make(chan struct{}, cfg.MaxConcurrent)}
+}
+
+func (e *DockerExecutor) memoryLimitForLang(language string) string {
+	if e.cfg.MemoryLimit != "" {
+		return e.cfg.MemoryLimit
+	}
+	switch strings.ToLower(strings.TrimSpace(language)) {
+	case "c", "cpp":
+		return "512m"
+	default:
+		return "256m"
+	}
+}
+
+func (e *DockerExecutor) imageForLang(language, defaultImage string) string {
+	if e.cfg.Images != nil {
+		if pinned, ok := e.cfg.Images[strings.ToLower(strings.TrimSpace(language))]; ok && pinned != "" {
+			return pinned
+		}
+	}
+	return defaultImage
+}
+
+func defaultWorkBaseDir() string {
+	if cacheDir, err := os.UserCacheDir(); err == nil && strings.TrimSpace(cacheDir) != "" {
+		return filepath.Join(cacheDir, "unicompute", "sandbox_work")
+	}
+	return filepath.Join(os.TempDir(), "unicompute-sandbox-work")
 }
 
 // Execute compiles/runs one job inside a constrained container. The Docker host
@@ -86,7 +134,24 @@ func (e *DockerExecutor) Execute(parent context.Context, req Request) Response {
 		return resp
 	}
 
-	workDir, err := os.MkdirTemp("", "unicompute-codejob-*")
+	isDefaultWorkBase := e.cfg.WorkBaseDir == ""
+	workBaseDir := e.cfg.WorkBaseDir
+	if isDefaultWorkBase {
+		workBaseDir = defaultWorkBaseDir()
+	}
+	if err := os.MkdirAll(workBaseDir, 0700); err != nil {
+		resp.Error = fmt.Sprintf("create sandbox work base directory: %v", err)
+		resp.DurationMs = time.Since(started).Milliseconds()
+		return resp
+	}
+	if isDefaultWorkBase {
+		if err := os.Chmod(workBaseDir, 0700); err != nil {
+			resp.Error = fmt.Sprintf("set sandbox work base directory permissions: %v", err)
+			resp.DurationMs = time.Since(started).Milliseconds()
+			return resp
+		}
+	}
+	workDir, err := os.MkdirTemp(workBaseDir, "unicompute-codejob-*")
 	if err != nil {
 		resp.Error = fmt.Sprintf("create temporary source directory: %v", err)
 		resp.DurationMs = time.Since(started).Milliseconds()
@@ -100,6 +165,7 @@ func (e *DockerExecutor) Execute(parent context.Context, req Request) Response {
 		resp.DurationMs = time.Since(started).Milliseconds()
 		return resp
 	}
+	image = e.imageForLang(req.Language, image)
 	sourcePath := filepath.Join(workDir, sourceName)
 	if err := os.WriteFile(sourcePath, []byte(req.Source), 0644); err != nil {
 		resp.Error = fmt.Sprintf("write source file: %v", err)
@@ -149,10 +215,8 @@ func (e *DockerExecutor) Execute(parent context.Context, req Request) Response {
 	if runErr != nil {
 		// A timeout or failure can terminate the Docker CLI before it removes the container.
 		// Explicitly remove this uniquely named job container with a short independent
-		// context so timed-out programs do not continue consuming resources.
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_ = exec.CommandContext(cleanupCtx, "docker", "rm", "-f", containerName).Run()
-		cleanupCancel()
+		// context (retrying once on failure) so timed-out programs do not leak resources.
+		removeContainerWithRetry(containerName, jobCtx.Err() == nil)
 	}
 
 	resp.Stdout = stdout.String()
@@ -167,6 +231,9 @@ func (e *DockerExecutor) Execute(parent context.Context, req Request) Response {
 		} else {
 			if exitErr, ok := errors.AsType[*exec.ExitError](runErr); ok {
 				resp.ExitCode = exitErr.ExitCode()
+				if diag := detectDockerInfraError(resp.ExitCode, resp.Stderr); diag != "" {
+					resp.Error = diag
+				}
 			} else {
 				resp.Error = fmt.Sprintf("could not run Docker job (is Docker installed and running, and is the image available?): %v", runErr)
 			}
@@ -178,11 +245,57 @@ func (e *DockerExecutor) Execute(parent context.Context, req Request) Response {
 	return resp
 }
 
-func (e *DockerExecutor) buildDockerArgs(containerName, absDir, image, command string) []string {
-	return e.buildDockerArgsForLang("cpp", containerName, absDir, image, command)
+func removeContainerWithRetry(containerName string, allowMissing bool) {
+	removeOnce := func() error {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cleanupCancel()
+		out, err := exec.CommandContext(cleanupCtx, "docker", "rm", "-f", containerName).CombinedOutput()
+		if err != nil {
+			trimmed := strings.TrimSpace(string(out))
+			if allowMissing && strings.Contains(strings.ToLower(trimmed), "no such container") {
+				return nil
+			}
+			if trimmed != "" {
+				return fmt.Errorf("%w: %s", err, trimmed)
+			}
+			return err
+		}
+		return nil
+	}
+	if err := removeOnce(); err != nil {
+		log.Printf("[WARN] docker rm -f %s failed (retrying once after 200ms): %v", containerName, err)
+		time.Sleep(200 * time.Millisecond)
+		if retryErr := removeOnce(); retryErr != nil {
+			log.Printf("[WARN] docker rm -f %s retry failed: %v", containerName, retryErr)
+		}
+	}
+}
+
+func detectDockerInfraError(exitCode int, stderr string) string {
+	if exitCode != 125 && exitCode != 126 && exitCode != 127 {
+		return ""
+	}
+	lower := strings.ToLower(stderr)
+	indicators := []string{
+		"unable to find image",
+		"cannot connect to the docker daemon",
+		"no such image",
+		"permission denied",
+	}
+	for _, ind := range indicators {
+		if strings.Contains(lower, ind) {
+			detail := strings.TrimSpace(stderr)
+			if len(detail) > 512 {
+				detail = detail[:512] + "..."
+			}
+			return fmt.Sprintf("docker infrastructure error (exit %d): %s", exitCode, detail)
+		}
+	}
+	return ""
 }
 
 func (e *DockerExecutor) buildDockerArgsForLang(language, containerName, absDir, image, command string) []string {
+	memLimit := e.memoryLimitForLang(language)
 	tmpfsMount := "/tmp:rw,noexec,nosuid,nodev,size=64m"
 	switch strings.ToLower(strings.TrimSpace(language)) {
 	case "c", "cpp":
@@ -190,11 +303,13 @@ func (e *DockerExecutor) buildDockerArgsForLang(language, containerName, absDir,
 	}
 	return []string{
 		"run", "--rm", "-i",
+		"--pull=never",
+		"--label", managedContainerLabel,
 		"--name", containerName,
 		"--network", "none",
 		"--ipc", "none",
-		"--memory", e.cfg.MemoryLimit,
-		"--memory-swap", e.cfg.MemoryLimit,
+		"--memory", memLimit,
+		"--memory-swap", memLimit,
 		"--cpus", e.cfg.CPULimit,
 		"--pids-limit", "64",
 		"--cap-drop", "ALL",
@@ -245,6 +360,34 @@ func CheckDocker(ctx context.Context) error {
 	}
 	if len(bytes.TrimSpace(out)) == 0 {
 		return fmt.Errorf("docker returned an empty server version")
+	}
+	return nil
+}
+
+// ReapOrphanedContainers removes any leftover containers carrying the
+// unicompute.managed=true label.
+func ReapOrphanedContainers(ctx context.Context) error {
+	listCmd := exec.CommandContext(ctx, "docker", "ps", "-aq", "--filter", "label="+managedContainerLabel)
+	var stderr bytes.Buffer
+	listCmd.Stderr = &stderr
+	out, err := listCmd.Output()
+	if err != nil {
+		if trimmed := strings.TrimSpace(stderr.String()); trimmed != "" {
+			return fmt.Errorf("list orphaned containers: %s", trimmed)
+		}
+		return fmt.Errorf("list orphaned containers: %w", err)
+	}
+	ids := strings.Fields(string(out))
+	if len(ids) == 0 {
+		return nil
+	}
+	args := append([]string{"rm", "-f"}, ids...)
+	rmOut, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput()
+	if err != nil {
+		if trimmed := strings.TrimSpace(string(rmOut)); trimmed != "" {
+			return fmt.Errorf("remove orphaned containers: %s", trimmed)
+		}
+		return fmt.Errorf("remove orphaned containers: %w", err)
 	}
 	return nil
 }
