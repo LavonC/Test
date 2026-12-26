@@ -198,7 +198,7 @@ const state = {
 let wsInstance = null;
 let wsReconnectAttempts = 0;
 let wsReconnectTimer = null;
-let isSyncing = false;
+let activeSyncPromise = null;
 let pollTimer = null;
 let lastOverviewWsRefresh = 0;
 let overviewWsRefreshTimer = null;
@@ -456,10 +456,14 @@ function classifyEvent(evt) {
 // =========================================================================
 // BACKEND SYNC & WEBSOCKET
 // =========================================================================
-async function syncBackend() {
-  if (isSyncing) return;
-  isSyncing = true;
-  try {
+async function syncBackend(force = false) {
+  if (activeSyncPromise) {
+    if (!force) return;
+    await activeSyncPromise;
+    if (activeSyncPromise) return activeSyncPromise;
+  }
+  const run = (async () => {
+    try {
     const [statusRes, coordRes, gpuRes, fleetRes, peersRes, tasksRes, blobsRes, workerRes] = await Promise.allSettled([
       apiFetchJson('/api/status'),
       apiFetchJson('/api/coordinator/status'),
@@ -705,8 +709,11 @@ async function syncBackend() {
   } catch (err) {
     console.warn('Backend sync warning:', err);
   } finally {
-    isSyncing = false;
+    if (activeSyncPromise === run) activeSyncPromise = null;
   }
+  })();
+  activeSyncPromise = run;
+  return run;
 }
 
 function scheduleOverviewWsRefresh() {
@@ -866,6 +873,11 @@ function refreshCurrentPageInPlace() {
   } else if (page === 'gpu') refreshGpuInPlace();
   else if (page === 'worker') refreshWorkerInPlace();
   else if (page === 'tasks') refreshTasksInPlace();
+  else if (page === 'task-detail') {
+    if (document.getElementById('taskDetailMissing') && state.selectedTaskId && state.tasks.some(x => x.id === state.selectedTaskId)) {
+      renderCurrentPageOnly();
+    }
+  }
   else if (page === 'storage') refreshStorageInPlace();
   else if (page === 'nodes') {
     const tbody = document.getElementById('nodeTableBody');
@@ -1770,7 +1782,7 @@ async function dispatchGpuBatch(taskType = 'training') {
     } else {
       showToast(`GPU task ${res.job_id || ''} (${res.status || 'completed'})`);
     }
-    await syncBackend();
+    await syncBackend(true);
     if (res.job_id) openTaskDetail(res.job_id);
   } catch (err) {
     showToast('GPU run failed: ' + err.message, 'error');
@@ -2082,7 +2094,7 @@ async function submitCreatedTask() {
       } else {
         showToast(`Container job ${res.job_id || ''} exited ${res.exit_code}`);
       }
-      await syncBackend();
+      await syncBackend(true);
       if (res.job_id) openTaskDetail(res.job_id);
       else navigate('tasks');
     } else {
@@ -2101,7 +2113,7 @@ async function submitCreatedTask() {
       } else {
         showToast(`Dispatched GPU task ${res.job_id || ''} (${res.status || 'completed'})`);
       }
-      await syncBackend();
+      await syncBackend(true);
       if (res.job_id) openTaskDetail(res.job_id);
       else navigate('tasks');
     }
@@ -2111,8 +2123,22 @@ async function submitCreatedTask() {
 }
 
 function renderTaskDetail(container) {
-  const t = state.tasks.find(x => x.id === state.selectedTaskId) || state.tasks[0];
-  if (!t) { navigate('tasks'); return; }
+  const t = state.selectedTaskId
+    ? state.tasks.find(x => x.id === state.selectedTaskId)
+    : state.tasks[0];
+  if (!t) {
+    if (state.selectedTaskId) {
+      container.innerHTML = `
+        <div id="taskDetailMissing" class="bg-white rounded-xl border border-slate-200 p-6 text-xs text-slate-600 space-y-3">
+          <div class="font-semibold text-slate-900">Task <span class="font-mono-code">${escapeHtml(state.selectedTaskId)}</span> is not available in the current task list.</div>
+          <button type="button" data-action="nav" data-page="tasks" class="px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 font-medium">Back to Task Queue</button>
+        </div>
+      `;
+      return;
+    }
+    navigate('tasks');
+    return;
+  }
   container.innerHTML = `
     <div class="space-y-5">
       <div class="flex items-center gap-3">

@@ -2145,3 +2145,44 @@ func TestCodeRun_RemoteConnectFailureReturns502(t *testing.T) {
 		t.Errorf("expected structured job_id and error in 502 body, got %v", res)
 	}
 }
+
+func TestFavicon_ReturnsNoContent(t *testing.T) {
+	_, mux, cleanup := setupTestServer(t, "ws://127.0.0.1:8080/ws")
+	defer cleanup()
+
+	req := httptest.NewRequest(http.MethodGet, "/favicon.ico", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("GET /favicon.ico expected 204, got %d", rec.Code)
+	}
+
+	reqHead := httptest.NewRequest(http.MethodHead, "/favicon.ico", nil)
+	recHead := httptest.NewRecorder()
+	mux.ServeHTTP(recHead, reqHead)
+	if recHead.Code != http.StatusNoContent {
+		t.Fatalf("HEAD /favicon.ico expected 204, got %d", recHead.Code)
+	}
+
+	reqPost := httptest.NewRequest(http.MethodPost, "/favicon.ico", nil)
+	recPost := httptest.NewRecorder()
+	mux.ServeHTTP(recPost, reqPost)
+	if recPost.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /favicon.ico expected 405, got %d", recPost.Code)
+	}
+
+	subFS, err := fs.Sub(embeddedWebFS, "web")
+	if err != nil {
+		t.Fatalf("fs.Sub(embeddedWebFS, web) failed: %v", err)
+	}
+	mux.Handle("/", http.FileServer(http.FS(subFS)))
+	reqSVG := httptest.NewRequest(http.MethodGet, "/favicon.svg", nil)
+	recSVG := httptest.NewRecorder()
+	mux.ServeHTTP(recSVG, reqSVG)
+	if recSVG.Code != http.StatusOK {
+		t.Fatalf("GET /favicon.svg expected 200, got %d", recSVG.Code)
+	}
+	if ct := recSVG.Header().Get("Content-Type"); !strings.HasPrefix(ct, "image/svg+xml") {
+		t.Fatalf("GET /favicon.svg expected image/svg+xml Content-Type, got %q", ct)
+	}
+}

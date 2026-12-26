@@ -509,6 +509,13 @@ func (s *ServerState) authMiddleware(next http.HandlerFunc, allowedMethods ...st
 
 // SetupRoutes registers all REST, bootstrap, and WebSocket API endpoints.
 func (s *ServerState) SetupRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("/favicon.ico", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
 	mux.HandleFunc("/auth/bootstrap", s.handleAuthBootstrap)
 	mux.HandleFunc("/api/status", s.authMiddleware(s.handleStatus, http.MethodGet))
 	mux.HandleFunc("/api/coordinator/connect", s.authMiddleware(s.handleCoordinatorConnect, http.MethodPost))
