@@ -9,6 +9,7 @@ mkdir -p bin
 CGO_ENABLED=0 go build -ldflags="-s -w" -o bin/unicompute-node ./cmd/unicompute-node
 CGO_ENABLED=0 go build -ldflags="-s -w" -o bin/unicompute-coordinator ./cmd/unicompute-coordinator
 CGO_ENABLED=0 go build -ldflags="-s -w" -o bin/verify-obj3 ./cmd/verify-obj3
+CGO_ENABLED=0 go build -ldflags="-s -w" -o bin/test-samples ./cmd/test-samples
 CGO_ENABLED=0 go build -ldflags="-s -w" -o bin/unicompute-gui ./cmd/unicompute-gui
 
 chmod +x bin/*

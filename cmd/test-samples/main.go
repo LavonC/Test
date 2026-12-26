@@ -85,7 +85,24 @@ func main() {
 		}
 	}
 
-	// 1.4 Test Model JSON Capsule & Checkpoint
+	// 1.4 Shared Memory Matrix Transpose (Portable)
+	transposePath := filepath.Join("samples", "gpu", "matrix_transpose.cu")
+	content, err = os.ReadFile(transposePath)
+	if err != nil {
+		fmt.Printf(" [FAIL] Could not read %s: %v\n", transposePath, err)
+		allPassed = false
+	} else {
+		res := hipify.TranslateCUDAToHIP(string(content))
+		if !res.Success || !res.Report.IsPortable || res.Report.SuggestedAction != "TRANSLATE_TO_HIP" {
+			fmt.Printf(" [FAIL] matrix_transpose.cu failed: Success=%v, Portable=%v, Action=%s\n", res.Success, res.Report.IsPortable, res.Report.SuggestedAction)
+			allPassed = false
+		} else {
+			fmt.Printf("  -> [PASS] %s: Translated to HIP C++ (%d replacements, Action=%s)\n",
+				transposePath, res.ReplacementsMade, res.Report.SuggestedAction)
+		}
+	}
+
+	// 1.5 Test Model JSON Capsule & Checkpoint
 	fmt.Println("\n[TEST GROUP 2] Model Capsule & Checkpoint Serialization")
 	modelPath := filepath.Join("samples", "gpu", "test_model.json")
 	modelBytes, err := os.ReadFile(modelPath)
@@ -156,16 +173,20 @@ func main() {
 	}
 
 	codeSamples := []struct {
-		name string
-		lang string
-		path string
+		name      string
+		lang      string
+		path      string
+		stdinPath string
+		timeout   int
 	}{
-		{"calc.py", "python", filepath.Join("samples", "python", "calc.py")},
-		{"hello.c", "c", filepath.Join("samples", "c", "hello.c")},
-		{"fib.cpp", "cpp", filepath.Join("samples", "cpp", "fib.cpp")},
-		{"timeout_test.py", "python", filepath.Join("samples", "security", "timeout_test.py")},
-		{"network_leak_test.py", "python", filepath.Join("samples", "security", "network_leak_test.py")},
-		{"mem_limit_test.py", "python", filepath.Join("samples", "security", "mem_limit_test.py")},
+		{"calc.py", "python", filepath.Join("samples", "python", "calc.py"), filepath.Join("samples", "python", "input.txt"), 10},
+		{"hello.c", "c", filepath.Join("samples", "c", "hello.c"), "", 10},
+		{"fib.cpp", "cpp", filepath.Join("samples", "cpp", "fib.cpp"), "", 10},
+		{"system_info.c", "c", filepath.Join("samples", "c", "system_info.c"), "", 10},
+		{"matrix_multiply.py", "python", filepath.Join("samples", "python", "matrix_multiply.py"), "", 10},
+		{"timeout_test.py", "python", filepath.Join("samples", "security", "timeout_test.py"), "", 3},
+		{"network_leak_test.py", "python", filepath.Join("samples", "security", "network_leak_test.py"), "", 10},
+		{"mem_limit_test.py", "python", filepath.Join("samples", "security", "mem_limit_test.py"), "", 10},
 	}
 
 	for _, sample := range codeSamples {
@@ -176,11 +197,23 @@ func main() {
 			continue
 		}
 
+		var stdinText string
+		if sample.stdinPath != "" {
+			stdinBytes, err := os.ReadFile(sample.stdinPath)
+			if err != nil {
+				fmt.Printf(" [FAIL] Could not read stdin %s for %s: %v\n", sample.stdinPath, sample.name, err)
+				allPassed = false
+				continue
+			}
+			stdinText = string(stdinBytes)
+		}
+
 		req := codeexec.Request{
 			JobID:          "verify-" + sample.name,
 			Language:       sample.lang,
 			Source:         string(src),
-			TimeoutSeconds: 10,
+			Stdin:          stdinText,
+			TimeoutSeconds: sample.timeout,
 		}
 
 		encoded, err := codeexec.EncodeRequest(req)
@@ -197,16 +230,28 @@ func main() {
 			continue
 		}
 
-		if decoded.JobID != req.JobID || decoded.Language != strings.ToLower(req.Language) || len(decoded.Source) != len(req.Source) {
+		if decoded.JobID != req.JobID || decoded.Language != strings.ToLower(req.Language) || decoded.Source != req.Source || decoded.Stdin != req.Stdin {
 			fmt.Printf(" [FAIL] Round-trip mismatch for %s\n", sample.name)
 			allPassed = false
 			continue
 		}
 
-		if dockerExec != nil {
+		if *runDocker {
+			if dockerExec == nil {
+				fmt.Printf(" [FAIL] %s (%s): Docker unavailable for -run-docker execution\n", sample.name, sample.lang)
+				allPassed = false
+				continue
+			}
 			res := dockerExec.Execute(context.Background(), req)
-			fmt.Printf("  -> [PASS] %s (%s, %d bytes): Live container execution completed (exit=%d, time=%dms, err=%v)\n",
-				sample.name, sample.lang, len(src), res.ExitCode, res.DurationMs, res.Error)
+			ok, reason := evaluateDockerSample(sample.name, res)
+			if ok {
+				fmt.Printf("  -> [PASS] %s (%s, %d bytes): Live container execution verified (exit=%d, timedOut=%v, time=%dms)\n",
+					sample.name, sample.lang, len(src), res.ExitCode, res.TimedOut, res.DurationMs)
+			} else {
+				fmt.Printf("  -> [FAIL] %s (%s, %d bytes): %s (exit=%d, timedOut=%v, time=%dms, err=%q)\n",
+					sample.name, sample.lang, len(src), reason, res.ExitCode, res.TimedOut, res.DurationMs, res.Error)
+				allPassed = false
+			}
 		} else {
 			fmt.Printf("  -> [PASS] %s (%s, %d bytes): Wire protocol encode/decode verified.\n",
 				sample.name, sample.lang, len(src))
@@ -221,4 +266,36 @@ func main() {
 		os.Exit(1)
 	}
 	fmt.Println("=======================================================================")
+}
+
+func evaluateDockerSample(name string, res codeexec.Response) (bool, string) {
+	switch name {
+	case "calc.py":
+		if res.ExitCode == 0 && strings.Contains(res.Stdout, "Records Processed : 32") {
+			return true, ""
+		}
+		return false, "expected ExitCode==0 and stdout containing 'Records Processed : 32'"
+	case "hello.c", "fib.cpp", "system_info.c", "matrix_multiply.py":
+		if res.ExitCode == 0 && res.Error == "" {
+			return true, ""
+		}
+		return false, "expected ExitCode==0 and empty Error"
+	case "timeout_test.py":
+		if res.TimedOut && res.ExitCode != 0 {
+			return true, ""
+		}
+		return false, "expected TimedOut==true and ExitCode!=0"
+	case "network_leak_test.py":
+		if res.ExitCode == 0 && strings.Contains(res.Stdout, "AIR-GAP VERIFICATION PASSED") {
+			return true, ""
+		}
+		return false, "expected ExitCode==0 and stdout containing 'AIR-GAP VERIFICATION PASSED'"
+	case "mem_limit_test.py":
+		if res.ExitCode == 137 || strings.Contains(res.Stdout, "MEMORY CAPPING ENFORCED") {
+			return true, ""
+		}
+		return false, "expected ExitCode==137 or stdout containing 'MEMORY CAPPING ENFORCED'"
+	default:
+		return false, "no live Docker assertion defined for sample"
+	}
 }

@@ -5,7 +5,6 @@ Designed for the UniCompute repository and multi-language software stacks.
 """
 
 import argparse
-import fnmatch
 import json
 import os
 import sys
@@ -353,7 +352,7 @@ def pack_project(
     py_files = [f for f in included_files if f.endswith((".py", ".ipynb"))]
     web_files = [f for f in included_files if f.endswith((".html", ".css", ".js", ".ts"))]
     script_files = [f for f in included_files if f.endswith((".ps1", ".sh", ".bat", ".cmd"))]
-    config_files = [f for f in included_files if f.endswith((".yaml", ".yml", ".json", ".mod", ".sum", ".service")) or f in {".gitignore", "Dockerfile", "Caddyfile"}]
+    config_files = [f for f in included_files if f.endswith((".yaml", ".yml", ".json", ".mod", ".sum", ".service")) or Path(f).name in {".gitignore", "Dockerfile", "Caddyfile"}]
     doc_files = [f for f in included_files if f.endswith((".md", ".txt", ".rst"))]
 
     pkg_files = [f for f in included_files if f.startswith("pkg/")]
