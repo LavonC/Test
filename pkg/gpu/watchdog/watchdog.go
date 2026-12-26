@@ -50,6 +50,7 @@ type Watchdog struct {
 	doneChan   chan struct{}
 	started    bool
 	lastActive time.Time
+	platform   platformState
 }
 
 // NewWatchdog initializes a watchdog with custom pause and resume callbacks.

@@ -31,6 +31,8 @@ type lastInputInfo struct {
 	dwTime uint32
 }
 
+type platformState struct{}
+
 func isInputTelemetrySupported() bool {
 	return true
 }

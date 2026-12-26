@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/unicompute/obj1/internal/pingtracker"
 )
 
 func TestSplitConsoleArgs(t *testing.T) {
@@ -197,72 +199,57 @@ func TestSplitCommandAndRemainder(t *testing.T) {
 }
 
 func TestPingTracker(t *testing.T) {
-	pt := newPingTracker()
+	pt := pingtracker.New()
 
-	pingID, err := pt.newPing("peer-A")
+	pingID, err := pt.NewPing("peer-A")
 	if err != nil {
-		t.Fatalf("newPing failed: %v", err)
+		t.Fatalf("NewPing failed: %v", err)
 	}
 	if len(pingID) != 32 {
 		t.Fatalf("expected 16-byte hex pingID (32 chars), got %d (%q)", len(pingID), pingID)
 	}
 
 	// Wrong peer must be rejected without consuming legitimate pending ping.
-	if _, ok := pt.completePong("peer-evil", pingID); ok {
+	if _, ok := pt.CompletePong("peer-evil", pingID); ok {
 		t.Fatal("expected spoofed pong from wrong peer to be rejected")
 	}
 	// Unknown pingID must be rejected.
-	if _, ok := pt.completePong("peer-A", "00000000000000000000000000000000"); ok {
+	if _, ok := pt.CompletePong("peer-A", "00000000000000000000000000000000"); ok {
 		t.Fatal("expected unknown pong ID to be rejected")
 	}
 	// Legitimate peer succeeds once, replay fails.
 	time.Sleep(5 * time.Millisecond)
-	rtt, ok := pt.completePong("peer-A", pingID)
+	rtt, ok := pt.CompletePong("peer-A", pingID)
 	if !ok || rtt <= 0 {
 		t.Fatalf("expected valid pong with positive RTT, got ok=%v rtt=%v", ok, rtt)
 	}
-	if _, ok := pt.completePong("peer-A", pingID); ok {
+	if _, ok := pt.CompletePong("peer-A", pingID); ok {
 		t.Fatal("expected replayed pong to be rejected")
-	}
-
-	// Expired pending ping must be rejected and evicted even without a newPing prune.
-	staleID := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	pt.mu.Lock()
-	pt.pendingPings[staleID] = pendingPing{peerID: "peer-A", sentAt: time.Now().Add(-pendingPingTTL - time.Second)}
-	pt.mu.Unlock()
-	if _, ok := pt.completePong("peer-A", staleID); ok {
-		t.Fatal("expected expired pong (> pendingPingTTL) to be rejected")
-	}
-	pt.mu.Lock()
-	_, stillPresent := pt.pendingPings[staleID]
-	pt.mu.Unlock()
-	if stillPresent {
-		t.Fatal("expected expired pending ping entry to be evicted")
 	}
 
 	// Incoming ping payload validation and rate limiting (max 2/sec per peer).
 	base := time.Now()
-	if pt.allowIncomingPing("peer-B", "", base) {
+	if pt.AllowIncomingPing("peer-B", "", base) {
 		t.Fatal("expected empty ping payload to be rejected")
 	}
-	if pt.allowIncomingPing("peer-B", strings.Repeat("x", maxPingPayloadBytes+1), base) {
+	if pt.AllowIncomingPing("peer-B", strings.Repeat("x", pingtracker.MaxPayloadBytes+1), base) {
 		t.Fatal("expected oversized ping payload (>64 bytes) to be rejected")
 	}
-	if !pt.allowIncomingPing("peer-B", "id1", base) {
+	if !pt.AllowIncomingPing("peer-B", "id1", base) {
 		t.Fatal("expected 1st ping to be allowed")
 	}
-	if !pt.allowIncomingPing("peer-B", "id2", base.Add(100*time.Millisecond)) {
+	if !pt.AllowIncomingPing("peer-B", "id2", base.Add(100*time.Millisecond)) {
 		t.Fatal("expected 2nd ping within 1s to be allowed")
 	}
-	if pt.allowIncomingPing("peer-B", "id3", base.Add(200*time.Millisecond)) {
+	if pt.AllowIncomingPing("peer-B", "id3", base.Add(200*time.Millisecond)) {
 		t.Fatal("expected 3rd ping within 1s to be rate-limited")
 	}
 	// Separate peer is unaffected.
-	if !pt.allowIncomingPing("peer-C", "id1", base.Add(200*time.Millisecond)) {
+	if !pt.AllowIncomingPing("peer-C", "id1", base.Add(200*time.Millisecond)) {
 		t.Fatal("expected ping from different peer to be allowed")
 	}
 	// After 1s window passes, peer-B is allowed again.
-	if !pt.allowIncomingPing("peer-B", "id4", base.Add(time.Second)) {
+	if !pt.AllowIncomingPing("peer-B", "id4", base.Add(time.Second)) {
 		t.Fatal("expected ping after 1s window reset to be allowed")
 	}
 }

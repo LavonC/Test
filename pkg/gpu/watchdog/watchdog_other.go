@@ -13,6 +13,15 @@ import (
 	"time"
 )
 
+const idleQueryMinInterval = 500 * time.Millisecond
+
+type platformState struct {
+	xprintidlePath string
+	lastIdleQuery  time.Time
+	lastIdleDur    time.Duration
+	lastIdleOK     bool
+}
+
 func isInputTelemetrySupported() bool {
 	if os.Getenv("DISPLAY") == "" {
 		return false
@@ -23,11 +32,19 @@ func isInputTelemetrySupported() bool {
 
 // Start begins the polling loop on Linux/macOS.
 func (w *Watchdog) Start() {
+	var xprintidlePath string
+	if os.Getenv("DISPLAY") != "" {
+		if path, err := exec.LookPath("xprintidle"); err == nil {
+			xprintidlePath = path
+		}
+	}
+
 	w.mu.Lock()
 	if w.started || w.state == StateStopped {
 		w.mu.Unlock()
 		return
 	}
+	w.platform.xprintidlePath = xprintidlePath
 	w.started = true
 	w.mu.Unlock()
 	go w.pollLoop()
@@ -97,8 +114,8 @@ func (w *Watchdog) pollLoop() {
 		case <-ticker.C:
 			onBattery := w.queryLinuxBattery()
 			batteryPct := linuxBatteryPercent("/sys/class/power_supply")
-			userIdle, hasInput := queryXPrintIdle()
 			now := time.Now()
+			userIdle, hasInput := w.queryXPrintIdle(now)
 
 			w.mu.Lock()
 			if w.state == StateStopped {
@@ -123,25 +140,41 @@ func (w *Watchdog) queryLinuxBattery() bool {
 	return isLinuxOnBattery("/sys/class/power_supply")
 }
 
-func queryXPrintIdle() (time.Duration, bool) {
-	if os.Getenv("DISPLAY") == "" {
+func (w *Watchdog) queryXPrintIdle(now time.Time) (time.Duration, bool) {
+	w.mu.RLock()
+	path := w.platform.xprintidlePath
+	lastQuery := w.platform.lastIdleQuery
+	lastDur := w.platform.lastIdleDur
+	lastOK := w.platform.lastIdleOK
+	w.mu.RUnlock()
+
+	if path == "" || os.Getenv("DISPLAY") == "" {
 		return 0, false
 	}
-	path, err := exec.LookPath("xprintidle")
-	if err != nil {
-		return 0, false
+	if !lastQuery.IsZero() && now.Sub(lastQuery) < idleQueryMinInterval {
+		return lastDur, lastOK
 	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, path).Output()
-	if err != nil {
-		return 0, false
+
+	var dur time.Duration
+	var ok bool
+	if err == nil {
+		ms, parseErr := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
+		if parseErr == nil && ms >= 0 {
+			dur = time.Duration(ms) * time.Millisecond
+			ok = true
+		}
 	}
-	ms, err := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
-	if err != nil || ms < 0 {
-		return 0, false
-	}
-	return time.Duration(ms) * time.Millisecond, true
+
+	w.mu.Lock()
+	w.platform.lastIdleQuery = now
+	w.platform.lastIdleDur = dur
+	w.platform.lastIdleOK = ok
+	w.mu.Unlock()
+	return dur, ok
 }
 
 func linuxBatteryPercent(baseDir string) uint8 {

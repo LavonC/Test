@@ -70,6 +70,7 @@ func launchDesktopWindow(url string, userDataDir string) (*exec.Cmd, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
+	go func() { _ = cmd.Wait() }()
 	return nil, nil
 }
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"io/fs"
@@ -464,8 +465,52 @@ func TestStorageCAS_PutAndGet(t *testing.T) {
 	if bigRes["truncated"] != true {
 		t.Errorf("expected truncated == true for >512 KiB blob, got %v", bigRes["truncated"])
 	}
-	if bigRes["size_bytes"] != float64(512*1024) {
-		t.Errorf("expected size_bytes == %d, got %v", 512*1024, bigRes["size_bytes"])
+	if bigRes["size_bytes"] != float64(512*1024+128) {
+		t.Errorf("expected size_bytes == %d, got %v", 512*1024+128, bigRes["size_bytes"])
+	}
+	if bigRes["preview_bytes"] != float64(512*1024) {
+		t.Errorf("expected preview_bytes == %d, got %v", 512*1024, bigRes["preview_bytes"])
+	}
+	if bigRes["encoding"] != "utf-8" {
+		t.Errorf("expected encoding == utf-8 for ASCII blob, got %v", bigRes["encoding"])
+	}
+
+	// 4. Binary blob returns encoding: "base64" and exact decoded content
+	binaryPayload := []byte{0x00, 0x01, 0x7f, 0x80, 0xfe, 0xff}
+	b64In := base64.StdEncoding.EncodeToString(binaryPayload)
+	binPutBody, _ := json.Marshal(map[string]string{"content": b64In, "encoding": "base64"})
+	reqBinPut := httptest.NewRequest(http.MethodPost, "/api/storage/put", bytes.NewReader(binPutBody))
+	reqBinPut.Header.Set("Authorization", "Bearer "+token)
+	reqBinPut.Header.Set("Content-Type", "application/json")
+	recBinPut := httptest.NewRecorder()
+	mux.ServeHTTP(recBinPut, reqBinPut)
+	if recBinPut.Code != http.StatusOK {
+		t.Fatalf("PUT binary blob expected 200, got %d: %s", recBinPut.Code, recBinPut.Body.String())
+	}
+	var binPutRes map[string]any
+	_ = json.Unmarshal(recBinPut.Body.Bytes(), &binPutRes)
+	binID, _ := binPutRes["blob_id"].(string)
+
+	reqBinGet := httptest.NewRequest(http.MethodGet, "/api/storage/get?id="+binID, nil)
+	reqBinGet.Header.Set("Authorization", "Bearer "+token)
+	recBinGet := httptest.NewRecorder()
+	mux.ServeHTTP(recBinGet, reqBinGet)
+	if recBinGet.Code != http.StatusOK {
+		t.Fatalf("GET binary blob expected 200, got %d: %s", recBinGet.Code, recBinGet.Body.String())
+	}
+	var binGetRes map[string]any
+	_ = json.Unmarshal(recBinGet.Body.Bytes(), &binGetRes)
+	if binGetRes["encoding"] != "base64" {
+		t.Errorf("expected encoding == base64 for binary blob, got %v", binGetRes["encoding"])
+	}
+	if binGetRes["content"] != b64In {
+		t.Errorf("expected base64 content %q, got %v", b64In, binGetRes["content"])
+	}
+	if binGetRes["size_bytes"] != float64(len(binaryPayload)) {
+		t.Errorf("expected size_bytes == %d, got %v", len(binaryPayload), binGetRes["size_bytes"])
+	}
+	if binGetRes["preview_bytes"] != float64(len(binaryPayload)) {
+		t.Errorf("expected preview_bytes == %d, got %v", len(binaryPayload), binGetRes["preview_bytes"])
 	}
 }
 
@@ -491,7 +536,7 @@ func TestAPI_LocalShellBlockedByDefault(t *testing.T) {
 		t.Fatalf("failed to parse response JSON: %v", err)
 	}
 
-	expectedErr := "local/remote shell execution is disabled (start with -enable-remote-shell to opt in)"
+	expectedErr := "local shell execution is disabled (start with -enable-local-shell to opt in)"
 	if res["error"] != expectedErr {
 		t.Errorf("expected error %q, got %v", expectedErr, res["error"])
 	}
@@ -918,9 +963,7 @@ func TestAPI_LocalShellExecUsesSharedConcurrencyLimit(t *testing.T) {
 	s, mux, cleanup := setupTestServer(t, "ws://127.0.0.1:8080/ws")
 	defer cleanup()
 
-	s.mu.Lock()
-	s.nodeConfig.EnableRemoteShell = true
-	s.mu.Unlock()
+	s.SetLocalShellEnabled(true)
 
 	cmdStr := "sleep 0.4"
 	if runtime.GOOS == "windows" {
@@ -1080,8 +1123,8 @@ func TestStorageCAS_FullLifecycleAndValidation(t *testing.T) {
 	token := s.SessionToken()
 	payload := "full-lifecycle-cas-payload-12345"
 
-	// 1. Validation: empty and malformed payloads must return 400
-	badPutBodies := []string{``, `{}`, `{"content":""}`, `{invalid`}
+	// 1. Validation: missing content, malformed JSON, invalid base64/encoding must return 400
+	badPutBodies := []string{``, `{}`, `{invalid`, `{"content":"!!!","encoding":"base64"}`, `{"content":"x","encoding":"hex"}`}
 	for _, b := range badPutBodies {
 		req := httptest.NewRequest(http.MethodPost, "/api/storage/put", strings.NewReader(b))
 		req.Header.Set("Authorization", "Bearer "+token)
@@ -1091,6 +1134,21 @@ func TestStorageCAS_FullLifecycleAndValidation(t *testing.T) {
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("POST /api/storage/put with %q expected 400, got %d", b, rec.Code)
 		}
+	}
+
+	// Empty string "" blob is allowed
+	emptyReq := httptest.NewRequest(http.MethodPost, "/api/storage/put", strings.NewReader(`{"content":""}`))
+	emptyReq.Header.Set("Authorization", "Bearer "+token)
+	emptyReq.Header.Set("Content-Type", "application/json")
+	emptyRec := httptest.NewRecorder()
+	mux.ServeHTTP(emptyRec, emptyReq)
+	if emptyRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/storage/put with empty string expected 200, got %d: %s", emptyRec.Code, emptyRec.Body.String())
+	}
+	var emptyPutRes map[string]any
+	_ = json.Unmarshal(emptyRec.Body.Bytes(), &emptyPutRes)
+	if emptyPutRes["size_bytes"] != float64(0) {
+		t.Errorf("expected empty blob size_bytes 0, got %v", emptyPutRes["size_bytes"])
 	}
 
 	reqMissingID := httptest.NewRequest(http.MethodGet, "/api/storage/get", nil)
@@ -1371,8 +1429,13 @@ func TestCodeRun_ValidationAndNoDockerFallback(t *testing.T) {
 
 	token := s.SessionToken()
 
-	// 1. Empty source / invalid JSON -> 400
-	for _, b := range []string{`{"language":"python","source":""}`, `{bad`} {
+	// 1. Empty source / invalid JSON / out-of-range timeout -> 400
+	for _, b := range []string{
+		`{"language":"python","source":""}`,
+		`{bad`,
+		`{"language":"python","source":"print(1)","timeout":31}`,
+		`{"language":"python","source":"print(1)","timeout":-5}`,
+	} {
 		req := httptest.NewRequest(http.MethodPost, "/api/code/run", strings.NewReader(b))
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Content-Type", "application/json")
@@ -1383,15 +1446,15 @@ func TestCodeRun_ValidationAndNoDockerFallback(t *testing.T) {
 		}
 	}
 
-	// 2. Local execution with Docker disabled -> structured error JSON + FAILED (NO_DOCKER) task
+	// 2. Local execution with Docker disabled -> 503 structured error JSON + FAILED (NO_DOCKER) task
 	runBody := `{"peer_id":"local","language":"python","source":"print('hello')"}`
 	req := httptest.NewRequest(http.MethodPost, "/api/code/run", strings.NewReader(runBody))
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 structured error JSON, got %d: %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 Service Unavailable structured error JSON, got %d: %s", rec.Code, rec.Body.String())
 	}
 
 	var res map[string]any
@@ -1613,5 +1676,472 @@ func TestHandleSamples_ExecutableRelativeFallback(t *testing.T) {
 	_ = os.MkdirAll(cwdSamples, 0755)
 	if got := resolveSamplesDir(cwdWithSamples, exeInBin); got != cwdSamples {
 		t.Fatalf("expected CWD samples %q to win, got %q", cwdSamples, got)
+	}
+}
+
+func TestAPI_OriginEmptyPortBypassRejected(t *testing.T) {
+	s, mux, cleanup := setupTestServer(t, "ws://127.0.0.1:8080/ws")
+	defer cleanup()
+	s.SetActivePort(8080)
+
+	for _, origin := range []string{
+		"http://localhost",
+		"http://127.0.0.1",
+		"https://localhost",
+		"http://localhost:80",
+		"javascript://localhost:8080",
+		"ftp://localhost:8080",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+		req.Header.Set("Authorization", "Bearer "+s.SessionToken())
+		req.Header.Set("Origin", origin)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("expected 403 Forbidden for Origin %q when activePort=8080, got %d", origin, rec.Code)
+		}
+	}
+
+	// Uppercase loopback hostname with matching port should be accepted
+	okReq := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+	okReq.Header.Set("Authorization", "Bearer "+s.SessionToken())
+	okReq.Header.Set("Origin", "http://LOCALHOST:8080")
+	okRec := httptest.NewRecorder()
+	mux.ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusOK {
+		t.Errorf("expected 200 OK for Origin http://LOCALHOST:8080 when activePort=8080, got %d", okRec.Code)
+	}
+}
+
+func TestAuthBootstrap_OneTimeCookieAndCSRF(t *testing.T) {
+	s, mux, cleanup := setupTestServer(t, "ws://127.0.0.1:8080/ws")
+	defer cleanup()
+
+	// 1. Forbidden Origin on /auth/bootstrap -> 403
+	code := s.IssueBootstrapCode()
+	badOriginReq := httptest.NewRequest(http.MethodGet, "/auth/bootstrap?code="+code, nil)
+	badOriginReq.Header.Set("Origin", "http://evil.example.com")
+	badOriginRec := httptest.NewRecorder()
+	mux.ServeHTTP(badOriginRec, badOriginReq)
+	if badOriginRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for foreign origin on /auth/bootstrap, got %d", badOriginRec.Code)
+	}
+
+	// 2. Valid code sets HttpOnly SameSite=Strict Path=/ cookie uc_session and redirects 303 to /
+	req := httptest.NewRequest(http.MethodGet, "/auth/bootstrap?code="+code, nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 See Other, got %d", rec.Code)
+	}
+	if loc := rec.Header().Get("Location"); loc != "/" {
+		t.Errorf("expected redirect Location '/', got %q", loc)
+	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("expected Cache-Control 'no-store', got %q", cc)
+	}
+	if rp := rec.Header().Get("Referrer-Policy"); rp != "no-referrer" {
+		t.Errorf("expected Referrer-Policy 'no-referrer', got %q", rp)
+	}
+	var sessionCookie *http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			sessionCookie = c
+		}
+	}
+	if sessionCookie == nil {
+		t.Fatalf("expected %s cookie to be set", sessionCookieName)
+	}
+	if !sessionCookie.HttpOnly || sessionCookie.SameSite != http.SameSiteStrictMode || sessionCookie.Path != "/" {
+		t.Errorf("unexpected cookie attributes: %+v", sessionCookie)
+	}
+
+	// 3. Reused code rejected with 401
+	reuseReq := httptest.NewRequest(http.MethodGet, "/auth/bootstrap?code="+code, nil)
+	reuseRec := httptest.NewRecorder()
+	mux.ServeHTTP(reuseRec, reuseReq)
+	if reuseRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for reused bootstrap code, got %d", reuseRec.Code)
+	}
+
+	// 4. Expired code rejected with 401
+	expiredCode := s.IssueBootstrapCode()
+	s.bootstrapMu.Lock()
+	s.bootstrapCodes[expiredCode] = time.Now().Add(-1 * time.Second)
+	s.bootstrapMu.Unlock()
+	expReq := httptest.NewRequest(http.MethodGet, "/auth/bootstrap?code="+expiredCode, nil)
+	expRec := httptest.NewRecorder()
+	mux.ServeHTTP(expRec, expReq)
+	if expRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for expired bootstrap code, got %d", expRec.Code)
+	}
+
+	// 5. Cookie authenticates REST API, while still enforcing Origin and Content-Type CSRF defenses
+	okReq := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+	okReq.AddCookie(sessionCookie)
+	okRec := httptest.NewRecorder()
+	mux.ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 with uc_session cookie, got %d", okRec.Code)
+	}
+
+	csrfOriginReq := httptest.NewRequest(http.MethodPost, "/api/tasks", strings.NewReader(`{"class_ad":"x"}`))
+	csrfOriginReq.AddCookie(sessionCookie)
+	csrfOriginReq.Header.Set("Origin", "http://localhost")
+	csrfOriginReq.Header.Set("Content-Type", "application/json")
+	csrfOriginRec := httptest.NewRecorder()
+	mux.ServeHTTP(csrfOriginRec, csrfOriginReq)
+	if csrfOriginRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 CSRF origin check with cookie, got %d", csrfOriginRec.Code)
+	}
+
+	csrfCTReq := httptest.NewRequest(http.MethodPost, "/api/tasks", strings.NewReader(`{"class_ad":"x"}`))
+	csrfCTReq.AddCookie(sessionCookie)
+	csrfCTReq.Header.Set("Content-Type", "text/plain")
+	csrfCTRec := httptest.NewRecorder()
+	mux.ServeHTTP(csrfCTRec, csrfCTReq)
+	if csrfCTRec.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 Content-Type check with cookie, got %d", csrfCTRec.Code)
+	}
+
+	// 6. Cookie authenticates /api/events WebSocket upgrade
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	s.SetActivePort(0)
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/events"
+	wsHdr := http.Header{"Cookie": {sessionCookie.Name + "=" + sessionCookie.Value}}
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, wsHdr)
+	if err != nil {
+		t.Fatalf("expected /api/events WS upgrade with uc_session cookie to succeed: %v", err)
+	}
+	_ = conn.Close()
+}
+
+func TestTasks_MonotonicJobIDsNoCollision(t *testing.T) {
+	s, mux, cleanup := setupTestServer(t, "ws://127.0.0.1:8080/ws")
+	defer cleanup()
+	token := s.SessionToken()
+
+	const total = 65
+	seen := make(map[string]bool)
+	var seenMu sync.Mutex
+	var wg sync.WaitGroup
+	for range total {
+		wg.Go(func() {
+			req := httptest.NewRequest(http.MethodPost, "/api/tasks", strings.NewReader(`{"class_ad":"Tier == 2"}`))
+			req.Header.Set("Authorization", "Bearer "+token)
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Errorf("POST /api/tasks failed: %d %s", rec.Code, rec.Body.String())
+				return
+			}
+			var created ClusterTask
+			_ = json.Unmarshal(rec.Body.Bytes(), &created)
+			seenMu.Lock()
+			if seen[created.JobID] {
+				t.Errorf("duplicate JobID detected: %s", created.JobID)
+			}
+			seen[created.JobID] = true
+			seenMu.Unlock()
+		})
+	}
+	wg.Wait()
+	if len(seen) != total {
+		t.Fatalf("expected %d unique JobIDs, got %d", total, len(seen))
+	}
+}
+
+func TestGPURun_BatchesValidationAndSimulatedFields(t *testing.T) {
+	s, mux, cleanup := setupTestServer(t, "ws://127.0.0.1:8080/ws")
+	defer cleanup()
+	if err := s.node.EnableGPU(gpu.ManagerConfig{
+		StorageDir:         filepath.Join(t.TempDir(), "gpu"),
+		IgnoreBattery:      true,
+		IgnoreUserActivity: true,
+	}); err != nil {
+		t.Fatalf("EnableGPU failed: %v", err)
+	}
+	token := s.SessionToken()
+
+	for _, badBatches := range []int{-1, 501} {
+		body, _ := json.Marshal(map[string]any{"task_type": "training", "batches": badBatches})
+		req := httptest.NewRequest(http.MethodPost, "/api/gpu/run", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("expected 400 for batches=%d, got %d", badBatches, rec.Code)
+		}
+	}
+
+	body, _ := json.Marshal(map[string]any{"title": "Test Train", "task_type": "training", "batches": 3})
+	req := httptest.NewRequest(http.MethodPost, "/api/gpu/run", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	s.tasksMu.RLock()
+	if len(s.tasks) != 1 {
+		s.tasksMu.RUnlock()
+		t.Fatalf("expected 1 task, got %d", len(s.tasks))
+	}
+	task := s.tasks[0]
+	s.tasksMu.RUnlock()
+	if !task.Simulated || task.Title != "Test Train" || task.Status != "COMPLETED" || task.ExitCode == nil {
+		t.Errorf("unexpected GPU ClusterTask fields: %+v", task)
+	}
+}
+
+func TestCoordinatorStatus_DegradedAndURLParsing(t *testing.T) {
+	if got := coordinatorHTTPBaseURL("wss://example.com:8443/ws?foo=bar"); got != "https://example.com:8443" {
+		t.Errorf("unexpected coordinatorHTTPBaseURL: %q", got)
+	}
+	if got := coordinatorHTTPBaseURL("ws://127.0.0.1:8080/prefix/ws"); got != "http://127.0.0.1:8080/prefix" {
+		t.Errorf("unexpected coordinatorHTTPBaseURL with prefix: %q", got)
+	}
+	if got := coordinatorHTTPBaseURL("wss://example.com:8443/ws/"); got != "https://example.com:8443" {
+		t.Errorf("unexpected coordinatorHTTPBaseURL with trailing slash: %q", got)
+	}
+
+	mockCoord := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"healthy"}`))
+		case "/api/nodes":
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer mockCoord.Close()
+
+	s, mux, cleanup := setupTestServer(t, "ws://"+mockCoord.Listener.Addr().String()+"/ws")
+	defer cleanup()
+
+	req := httptest.NewRequest(http.MethodGet, "/api/coordinator/status", nil)
+	req.Header.Set("Authorization", "Bearer "+s.SessionToken())
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	var data map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &data)
+	if data["status"] != "DEGRADED" {
+		t.Errorf("expected DEGRADED for 500 /api/nodes, got %v", data["status"])
+	}
+	if _, hasThrottled := data["throttled_count"]; hasThrottled {
+		t.Errorf("expected fake throttled_count field to be removed")
+	}
+	if _, hasUnknown := data["unknown_peers_count"]; !hasUnknown {
+		t.Errorf("expected unknown_peers_count field in response")
+	}
+}
+
+func TestHandleSamples_RelativeSecurityClassificationAndExtraExts(t *testing.T) {
+	base := t.TempDir()
+	// Put samples inside a parent directory containing "security" to verify full path is NOT matched
+	root := filepath.Join(base, "my-security-workspace")
+	pyDir := filepath.Join(root, "samples", "python")
+	secDir := filepath.Join(root, "samples", "security")
+	gpuDir := filepath.Join(root, "samples", "gpu")
+	for _, d := range []string{pyDir, secDir, gpuDir} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = os.WriteFile(filepath.Join(pyDir, "normal.py"), []byte("print(1)"), 0644)
+	_ = os.WriteFile(filepath.Join(pyDir, "input.txt"), []byte("hello"), 0644)
+	_ = os.WriteFile(filepath.Join(secDir, "leak.py"), []byte("pass"), 0644)
+	_ = os.WriteFile(filepath.Join(gpuDir, "model.json"), []byte("{}"), 0644)
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(root); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(origWD) }()
+
+	s, mux, cleanup := setupTestServer(t, "ws://127.0.0.1:8080/ws")
+	defer cleanup()
+
+	req := httptest.NewRequest(http.MethodGet, "/api/samples", nil)
+	req.Header.Set("Authorization", "Bearer "+s.SessionToken())
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/samples failed: %d", rec.Code)
+	}
+	var res struct {
+		Samples []struct {
+			Name     string `json:"name"`
+			Category string `json:"category"`
+			Language string `json:"language"`
+		} `json:"samples"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	byName := make(map[string]string)
+	for _, item := range res.Samples {
+		byName[item.Name] = item.Category
+	}
+	if byName["normal.py"] != "Python Container (O2)" {
+		t.Errorf("expected normal.py category 'Python Container (O2)', got %q", byName["normal.py"])
+	}
+	if byName["leak.py"] != "Security (O2)" {
+		t.Errorf("expected leak.py category 'Security (O2)', got %q", byName["leak.py"])
+	}
+	if byName["input.txt"] != "Sample Data" {
+		t.Errorf("expected input.txt category 'Sample Data', got %q", byName["input.txt"])
+	}
+	if byName["model.json"] != "GPU Model (O3)" {
+		t.Errorf("expected model.json category 'GPU Model (O3)', got %q", byName["model.json"])
+	}
+}
+
+func TestEventsWS_BacklogDedupAndNonBlockingBroadcast(t *testing.T) {
+	s, mux, cleanup := setupTestServer(t, "ws://127.0.0.1:8080/ws")
+	defer cleanup()
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	s.SetActivePort(0)
+
+	s.Broadcast("backlog_1", "", "first", nil)
+	s.Broadcast("backlog_2", "", "second", nil)
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/events?token=" + s.SessionToken()
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	defer conn.Close()
+
+	s.Broadcast("live_3", "", "third", nil)
+
+	var seqs []uint64
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	for range 3 {
+		var evt EventMessage
+		if err := conn.ReadJSON(&evt); err != nil {
+			t.Fatalf("ReadJSON failed: %v", err)
+		}
+		seqs = append(seqs, evt.Seq)
+	}
+	if !(seqs[0] < seqs[1] && seqs[1] < seqs[2]) {
+		t.Fatalf("expected strictly increasing unique event Seq values, got %v", seqs)
+	}
+
+	// Non-blocking broadcast evicts stalled client with full send buffer using a separate disposable connection
+	stalledConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("stalled dial failed: %v", err)
+	}
+	defer stalledConn.Close()
+
+	done := make(chan struct{})
+	s.wsMu.Lock()
+	stalled := &wsClient{conn: stalledConn, send: make(chan EventMessage, 1)}
+	stalled.send <- EventMessage{Seq: 999}
+	s.wsClients[stalled] = true
+	s.wsMu.Unlock()
+
+	go func() {
+		s.Broadcast("overflow_test", "", "should not block", nil)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(1 * time.Second):
+		t.Fatal("Broadcast blocked on stalled WebSocket client")
+	}
+	if !stalled.closed.Load() {
+		t.Fatal("expected stalled client to be marked closed and evicted")
+	}
+}
+
+func TestWorkerSettings_UpdatesLazyDockerAllowlist(t *testing.T) {
+	s, mux, cleanup := setupTestServer(t, "ws://127.0.0.1:8080/ws")
+	defer cleanup()
+	s.SetCodeExecConfig(true, []string{"*"})
+
+	body := `{"code_allowlist":["peer-trusted-1"]}`
+	req := httptest.NewRequest(http.MethodPost, "/api/worker/settings", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+s.SessionToken())
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/worker/settings expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	s.mu.RLock()
+	got := append([]string(nil), s.codeExecAllowlist...)
+	s.mu.RUnlock()
+	if len(got) != 1 || got[0] != "peer-trusted-1" {
+		t.Fatalf("expected lazy Docker allowlist to update to [peer-trusted-1], got %v", got)
+	}
+}
+
+func TestCoordinatorStatus_NullNodesNormalizedToEmptySlice(t *testing.T) {
+	mockCoord := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"healthy"}`))
+		case "/api/nodes":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"count":0,"nodes":null}`))
+		}
+	}))
+	defer mockCoord.Close()
+
+	s, mux, cleanup := setupTestServer(t, "ws://"+mockCoord.Listener.Addr().String()+"/ws")
+	defer cleanup()
+
+	req := httptest.NewRequest(http.MethodGet, "/api/coordinator/status", nil)
+	req.Header.Set("Authorization", "Bearer "+s.SessionToken())
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	var data map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &data)
+	nodes, ok := data["node_ids"].([]any)
+	if !ok || len(nodes) != 0 {
+		t.Fatalf("expected node_ids to be empty JSON array [], got %#v", data["node_ids"])
+	}
+}
+
+func TestCodeRun_RemoteConnectFailureReturns502(t *testing.T) {
+	s, mux, cleanup := setupTestServer(t, "ws://127.0.0.1:1/ws")
+	defer cleanup()
+
+	body := `{"peer_id":"peer-unreachable","language":"python","source":"print(1)","timeout":5}`
+	req := httptest.NewRequest(http.MethodPost, "/api/code/run", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+s.SessionToken())
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 Bad Gateway on P2P auto-connect failure, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var res map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatalf("expected JSON body, got error: %v", err)
+	}
+	if res["job_id"] == "" || res["error"] == "" {
+		t.Errorf("expected structured job_id and error in 502 body, got %v", res)
 	}
 }

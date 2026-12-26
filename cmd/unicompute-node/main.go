@@ -3,9 +3,9 @@ package main
 import (
 	"bufio"
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -15,115 +15,17 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/unicompute/obj1/internal/pingtracker"
 	"github.com/unicompute/obj1/pkg/codeexec"
 	"github.com/unicompute/obj1/pkg/gpu"
 	"github.com/unicompute/obj1/pkg/node"
 	"github.com/unicompute/obj1/pkg/remoteshell"
 	"github.com/unicompute/obj1/pkg/transport"
 )
-
-const (
-	maxPingPayloadBytes = 64
-	maxPingsPerSec      = 2
-	pendingPingTTL      = 60 * time.Second
-)
-
-type pendingPing struct {
-	peerID string
-	sentAt time.Time
-}
-
-type peerPingRate struct {
-	windowStart time.Time
-	count       int
-}
-
-type pingTracker struct {
-	mu           sync.Mutex
-	pendingPings map[string]pendingPing
-	rateByPeer   map[string]peerPingRate
-}
-
-func newPingTracker() *pingTracker {
-	return &pingTracker{
-		pendingPings: make(map[string]pendingPing),
-		rateByPeer:   make(map[string]peerPingRate),
-	}
-}
-
-func (p *pingTracker) newPing(peerID string) (string, error) {
-	var raw [16]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		return "", err
-	}
-	pingID := hex.EncodeToString(raw[:])
-	now := time.Now()
-	p.mu.Lock()
-	for id, entry := range p.pendingPings {
-		if now.Sub(entry.sentAt) > pendingPingTTL {
-			delete(p.pendingPings, id)
-		}
-	}
-	p.pendingPings[pingID] = pendingPing{peerID: peerID, sentAt: now}
-	p.mu.Unlock()
-	return pingID, nil
-}
-
-func (p *pingTracker) cancelPing(pingID string) {
-	p.mu.Lock()
-	delete(p.pendingPings, pingID)
-	p.mu.Unlock()
-}
-
-func (p *pingTracker) allowIncomingPing(peerID, payload string, now time.Time) bool {
-	if len(payload) == 0 || len(payload) > maxPingPayloadBytes {
-		return false
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if len(p.rateByPeer) > 256 {
-		for k, v := range p.rateByPeer {
-			if now.Sub(v.windowStart) >= 5*time.Second {
-				delete(p.rateByPeer, k)
-			}
-		}
-	}
-	st := p.rateByPeer[peerID]
-	if st.windowStart.IsZero() || now.Sub(st.windowStart) >= time.Second {
-		p.rateByPeer[peerID] = peerPingRate{windowStart: now, count: 1}
-		return true
-	}
-	if st.count >= maxPingsPerSec {
-		return false
-	}
-	st.count++
-	p.rateByPeer[peerID] = st
-	return true
-}
-
-func (p *pingTracker) completePong(peerID, pingID string) (time.Duration, bool) {
-	if len(pingID) == 0 || len(pingID) > maxPingPayloadBytes {
-		return 0, false
-	}
-	p.mu.Lock()
-	entry, ok := p.pendingPings[pingID]
-	if !ok || entry.peerID != peerID {
-		p.mu.Unlock()
-		return 0, false
-	}
-	delete(p.pendingPings, pingID)
-	p.mu.Unlock()
-	rtt := time.Since(entry.sentAt)
-	if rtt > pendingPingTTL {
-		return 0, false
-	}
-	return rtt, true
-}
 
 func main() {
 	if err := run(); err != nil {
@@ -367,7 +269,7 @@ func run() error {
 	}
 
 	// Event hooks
-	pings := newPingTracker()
+	pings := pingtracker.New()
 
 	n.SetOnChunkReceived(func(peerID, chunkID string, size int64) {
 		fmt.Printf("\n[EVENT] Chunk %s (%d bytes) received from peer %s and stored\n> ", chunkID, size, peerID)
@@ -376,14 +278,14 @@ func run() error {
 	n.SetOnStreamMessage(func(peerID string, data []byte) {
 		msgStr := string(data)
 		if pingID, ok := strings.CutPrefix(msgStr, "__PING__:"); ok {
-			if !pings.allowIncomingPing(peerID, pingID, time.Now()) {
+			if !pings.AllowIncomingPing(peerID, pingID, time.Now()) {
 				return
 			}
 			_ = n.SendStream(peerID, []byte("__PONG__:"+pingID))
 			return
 		}
 		if pingID, ok := strings.CutPrefix(msgStr, "__PONG__:"); ok {
-			rtt, valid := pings.completePong(peerID, pingID)
+			rtt, valid := pings.CompletePong(peerID, pingID)
 			if !valid {
 				return
 			}
@@ -574,13 +476,13 @@ func run() error {
 					break
 				}
 				peerID := parts[1]
-				pingID, pingErr := pings.newPing(peerID)
+				pingID, pingErr := pings.NewPing(peerID)
 				if pingErr != nil {
 					fmt.Printf("Ping failed: %v\n", pingErr)
 					break
 				}
 				if err := n.SendStream(peerID, []byte("__PING__:"+pingID)); err != nil {
-					pings.cancelPing(pingID)
+					pings.CancelPing(pingID)
 					fmt.Printf("Ping failed: %v (are you connected? type 'connect %s')\n", err, peerID)
 				} else {
 					fmt.Printf("Ping sent to %s...\n", peerID)
@@ -1025,14 +927,20 @@ func run() error {
 						TaskType:     "training",
 						TotalBatches: totalBatches,
 					},
-					SourceCode:     string(srcBytes),
 					TimeoutSeconds: 60,
 				}
 				if lang == "onnx" {
+					if strings.HasSuffix(strings.ToLower(filePath), ".json") && !json.Valid(srcBytes) {
+						fmt.Printf("Invalid ONNX model JSON file: %s\n", filePath)
+						break
+					}
 					req.Manifest.TaskType = "inference"
+					req.Manifest.ModelArtifacts = []string{filePath}
 					req.InputTensors = map[string][]float32{
 						"input": {1.0, 2.0, 3.0, 4.0},
 					}
+				} else {
+					req.SourceCode = string(srcBytes)
 				}
 				fmt.Printf("[GPU-RUN] Executing %s task %s (local simulated run)...\n", lang, req.JobID)
 				execCtx, cancelExec := context.WithTimeout(context.Background(), 60*time.Second)
