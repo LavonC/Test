@@ -23,7 +23,7 @@ This guide covers prerequisites, code signing, building, operating, and verifyin
 
 UniCompute follows a 5-objective architecture separating a lightweight WSS control plane (`unicompute-coordinator`) from symmetric DTLS 1.2 WebRTC peers (`unicompute-node`, `unicompute-gui`):
 
-- **O1 — P2P Transport & NAT Traversal (Live)**: `pion/webrtc/v4` + `pion/dtls/v3` + `pion/ice/v4` + `pion/stun/v3` + `pion/turn/v4`, dual-stack STUN, RFC 6598 CGNAT detection, virtual NIC pruning (Hyper-V/WSL/Docker/VPN), early trickle-ICE candidate buffering, Ed25519 TOFU signaling with optional `-pinned-keys`, 16 MiB SCTP receive buffer, and embedded TURN (`pkg/relay/turn.go` with `-turn-min-port`/`-turn-max-port`).
+- **O1 — P2P Transport & NAT Traversal (Live)**: `pion/webrtc/v4` + `pion/dtls/v3` + `pion/ice/v4` + `pion/stun/v4` + `pion/turn/v5`, dual-stack STUN, RFC 6598 CGNAT detection, virtual NIC pruning (Hyper-V/WSL/Docker/VPN), early trickle-ICE candidate buffering, Ed25519 TOFU signaling with optional `-pinned-keys`, 16 MiB SCTP receive buffer, and embedded TURN (`pkg/relay/turn.go` with `-turn-min-port`/`-turn-max-port`).
 - **O2 — Multi-Tier CPU Sandboxing (Tier 2 Live)**: hardened Docker OCI containers (`gcc:14` `512m` for C/C++, `python:3.13-slim` `256m` for Python, `--pull=never`, `--network none`, `--ipc=none`, `--read-only`, `--cap-drop ALL`, `--security-opt no-new-privileges:true`, `--pids-limit 64`, `--ulimit fsize=16777216:16777216`, `--user 65534:65534`, `OwnerID`-scoped orphan reaping) and allowlist-gated remote shell with OS process-tree teardown. *(Planned: Tier 1 Wasmtime/Pyodide, gVisor `runsc`, Win32 AppContainer.)*
 - **O3 — GPU Acceleration & Governance (Partial / Simulated)**: pure-Go DXGI COM vtable adapter probe (`dxgi.dll` with PowerShell `Win32_VideoController` WMI fallback), `directml.dll`/`nvcuda.dll` checks, `nvidia-smi` telemetry enrichment, 50 ms battery & user-activity watchdog, Win32 JobObject memory/process/priority limits (`internal/winjob`), static CUDA-to-HIP analyzer & translator (`hipify-clang` + builtin fallback), and **pure-Go simulated ONNX runner (`Simulated: true`)** with SHA-256 checkpoint persistence. *(Planned: native out-of-process ONNX Runtime worker, P2P GPU RPC.)*
 - **O4 — Encrypted `RS(6,3)` Storage (Local Live)**: content-addressed disk vault (`pkg/blobstore`) with SHA-256 scrub, `reservedBytes` quota enforcement, startup `tmp/` sweep, and fail-closed unsolicited chunk pushes (`-allow-unsolicited-chunks` default `false`, capped at 64 MiB/peer). *(Planned: FastCDC + client-side AES-256-GCM with cross-user MLE disabled, `RS(6,3)` dispersal, Startup Safemode, key-free lazy repair.)*
@@ -103,7 +103,7 @@ Get-ChildItem -Path . -Recurse | Unblock-File
 ```powershell
 git clone https://github.com/unicompute/obj1.git UniComputeOBJ1
 cd UniComputeOBJ1
-go version   # Requires Go 1.27 (matching go.mod)
+go version   # Requires Go 1.27.5 (matching go.mod)
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
@@ -118,7 +118,7 @@ powershell -ExecutionPolicy Bypass -File .\test_all.ps1
 ```
 
 Phases verified:
-1. **Phase 1**: `go vet ./...` and unit tests across all `./pkg/...` and `./cmd/...` packages (passing only when exit code is `0` and output contains no `^--- FAIL:` line; SAC fallback builds & signs test binaries in `bin\`).
+1. **Phase 1**: `go vet ./...` and unit tests across all `./pkg/...`, `./cmd/...`, and `./internal/...` packages (passing only when exit code is `0` and output contains no `^--- FAIL:` line; SAC fallback builds & signs test binaries in `bin\`).
 2. **Phase 2**: `cmd/verify-obj3` (with SAC fallback build+sign) verifying DXGI/NVIDIA probe, HIPIFY sample reads & checks, Win32 JobObject, 50 ms watchdog, checkpoint integrity, and `Simulated: true` ONNX training/orchestration.
 3. **Phase 3**: Native host executions of `samples\c\hello.c` (compiled with `gcc.exe`), `samples\cpp\fib.cpp` (`g++.exe`), `samples\python\calc.py` + `input.txt`, `samples\security\timeout_test.py` (fails immediately if process exits prematurely), and `cmd/test-samples` (automatically passes `-run-docker` when `docker info` succeeds; otherwise marks `network_leak_test.py` and `mem_limit_test.py` as `SKIP`).
 4. **Phase 4**: Launches `bin\unicompute-gui.exe` on port `23098` with `-headless -port 23098 -signaling ws://127.0.0.1:8080/ws -print-session-token -gpu-ignore-battery -gpu-ignore-user-activity`; verifies `GET /auth/bootstrap?code=...` sets `uc_session` cookie and rejects replay with `401`; tests REST endpoints, `401` rejection on unauthenticated `/api/shell/exec`, token hygiene, worker allowlist, and `node --check` on frontend JS. Stops **only** the spawned PID in `finally`.
@@ -264,7 +264,7 @@ Run all sample checks with live Docker execution:
 go run ./cmd/test-samples -run-docker
 ```
 
-Any `.py`, `.c`, `.cpp`, `.cc`, `.cu`, or `.json` file added under `samples\` is automatically picked up by `/api/samples`.
+Any `.py`, `.c`, `.cpp`, `.cc`, `.cu`, `.json`, or `.txt` file added under `samples\` is automatically picked up by `/api/samples`.
 
 ---
 

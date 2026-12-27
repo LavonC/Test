@@ -235,6 +235,50 @@ func (c *PeerConnection) createTempChunkFile() (*os.File, error) {
 	return os.CreateTemp(c.chunkTempDir, "uc-chunk-*")
 }
 
+func (c *PeerConnection) initInFlightTempFileLocked(chunkID string, inflight *inFlightChunk, flags byte, totalSize uint64) (errMsg string, ok bool) {
+	if flags&protocol.FlagStart == 0 {
+		return "", false
+	}
+	if inflight.totalSize == 0 && totalSize > 0 {
+		if totalSize > MaxInFlightBytesPerPeer-c.totalInFlightBytes {
+			if inflight.hasWaiter {
+				select {
+				case inflight.errCh <- fmt.Errorf("in-flight chunk capacity exceeded"):
+				default:
+				}
+				c.deleteInFlightLocked(chunkID, true)
+			}
+			return "in-flight chunk capacity exceeded", false
+		}
+		inflight.totalSize = totalSize
+		c.totalInFlightBytes += totalSize
+	} else if totalSize != inflight.totalSize {
+		expectedSize := inflight.totalSize
+		if inflight.hasWaiter {
+			select {
+			case inflight.errCh <- fmt.Errorf("chunk size mismatch: expected %d, got %d", expectedSize, totalSize):
+			default:
+			}
+			c.deleteInFlightLocked(chunkID, true)
+		}
+		return fmt.Sprintf("chunk size mismatch: expected %d, got %d", expectedSize, totalSize), false
+	}
+	tmpFile, err := c.createTempChunkFile()
+	if err != nil {
+		if inflight.hasWaiter {
+			select {
+			case inflight.errCh <- err:
+			default:
+			}
+		}
+		c.deleteInFlightLocked(chunkID, true)
+		return err.Error(), false
+	}
+	inflight.tmpFile = tmpFile
+	inflight.tmpPath = tmpFile.Name()
+	return "", true
+}
+
 func (c *PeerConnection) deleteInFlightLocked(chunkID string, removeFile bool) (*inFlightChunk, bool) {
 	inflight, ok := c.inFlight[chunkID]
 	if !ok {
@@ -732,61 +776,18 @@ func (c *PeerConnection) handleChunkMessage(data []byte) {
 				c.totalInFlightBytes += totalSize
 				justCreated = true
 			}
-		} else if inflight.tmpFile == nil {
-			if flags&protocol.FlagStart == 0 {
+		}
+		if ok && inflight.tmpFile == nil {
+			if errMsg, ready := c.initInFlightTempFileLocked(chunkID, inflight, flags, totalSize); !ready {
 				c.inFlightMu.Unlock()
-				return
-			}
-			if inflight.totalSize == 0 && totalSize > 0 {
-				if totalSize > MaxInFlightBytesPerPeer-c.totalInFlightBytes {
-					if inflight.hasWaiter {
-						select {
-						case inflight.errCh <- fmt.Errorf("in-flight chunk capacity exceeded"):
-						default:
-						}
-						c.deleteInFlightLocked(chunkID, true)
-					}
-					c.inFlightMu.Unlock()
+				if errMsg != "" {
 					go func() {
-						_ = c.SendChunkError(chunkID, "in-flight chunk capacity exceeded")
+						_ = c.SendChunkError(chunkID, errMsg)
 					}()
-					return
 				}
-				inflight.totalSize = totalSize
-				c.totalInFlightBytes += totalSize
-			} else if totalSize != inflight.totalSize {
-				expectedSize := inflight.totalSize
-				if inflight.hasWaiter {
-					select {
-					case inflight.errCh <- fmt.Errorf("chunk size mismatch: expected %d, got %d", expectedSize, totalSize):
-					default:
-					}
-					c.deleteInFlightLocked(chunkID, true)
-				}
-				c.inFlightMu.Unlock()
-				go func() {
-					_ = c.SendChunkError(chunkID, fmt.Sprintf("chunk size mismatch: expected %d, got %d", expectedSize, totalSize))
-				}()
 				return
 			}
-			tmpFile, err := c.createTempChunkFile()
-			if err != nil {
-				if inflight.hasWaiter {
-					select {
-					case inflight.errCh <- err:
-					default:
-					}
-				}
-				c.deleteInFlightLocked(chunkID, true)
-				c.inFlightMu.Unlock()
-				go func() {
-					_ = c.SendChunkError(chunkID, err.Error())
-				}()
-				return
-			}
-			inflight.tmpFile = tmpFile
-			inflight.tmpPath = tmpFile.Name()
-		} else if totalSize != inflight.totalSize {
+		} else if ok && totalSize != inflight.totalSize {
 			expectedSize := inflight.totalSize
 			if inflight.hasWaiter {
 				select {

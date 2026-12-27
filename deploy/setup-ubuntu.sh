@@ -27,8 +27,16 @@ sudo ufw --force enable
 PUBLIC_IP=$(curl -s https://api.ipify.org || curl -s https://ifconfig.me || echo "127.0.0.1")
 echo "[INFO] Detected Public IP: ${PUBLIC_IP}"
 
-# 4. Install Go 1.27.5 if not installed
-if ! command -v go &> /dev/null; then
+# 4. Install Go 1.27.5 if absent or older than 1.27.5
+REQUIRED_GO="1.27.5"
+NEED_GO=1
+if command -v go &> /dev/null; then
+    CURRENT_GO=$(go version | sed -n 's/.*go\([0-9][0-9.]*\).*/\1/p' | head -n1 || true)
+    if [ -n "${CURRENT_GO}" ] && printf '%s\n%s\n' "${REQUIRED_GO}" "${CURRENT_GO}" | sort -V -C; then
+        NEED_GO=0
+    fi
+fi
+if [ "${NEED_GO}" -eq 1 ]; then
     DEB_ARCH=$(dpkg --print-architecture)
     case "${DEB_ARCH}" in
         amd64|arm64)
@@ -39,12 +47,14 @@ if ! command -v go &> /dev/null; then
             exit 1
             ;;
     esac
-    echo "[INFO] Installing Go 1.27.5 (${GO_ARCH})..."
-    wget -q "https://go.dev/dl/go1.27.5.linux-${GO_ARCH}.tar.gz"
-    sudo rm -rf /usr/local/go && sudo tar -C /usr/local -xzf "go1.27.5.linux-${GO_ARCH}.tar.gz"
-    rm "go1.27.5.linux-${GO_ARCH}.tar.gz"
-    echo 'export PATH=$PATH:/usr/local/go/bin' >> ~/.profile
-    export PATH=$PATH:/usr/local/go/bin
+    echo "[INFO] Installing Go ${REQUIRED_GO} (${GO_ARCH})..."
+    wget -q "https://go.dev/dl/go${REQUIRED_GO}.linux-${GO_ARCH}.tar.gz"
+    sudo rm -rf /usr/local/go && sudo tar -C /usr/local -xzf "go${REQUIRED_GO}.linux-${GO_ARCH}.tar.gz"
+    rm "go${REQUIRED_GO}.linux-${GO_ARCH}.tar.gz"
+    if ! grep -Fq 'export PATH=/usr/local/go/bin:$PATH' ~/.profile 2>/dev/null; then
+        echo 'export PATH=/usr/local/go/bin:$PATH' >> ~/.profile
+    fi
+    export PATH=/usr/local/go/bin:$PATH
 fi
 
 # 5. Create unicompute service user and directory

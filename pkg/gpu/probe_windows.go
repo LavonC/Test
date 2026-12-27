@@ -286,10 +286,10 @@ func ProbeHardware(ctx context.Context) (GPUProfile, error) {
 		probePowerShellWMI(ctx, &profile)
 	}
 
-	// 4. For NVIDIA adapters, enrich real-time free VRAM, temperature, and power draw via nvidia-smi.
+	// 4. For NVIDIA adapters, enrich real-time free VRAM, temperature, power draw, and driver version via nvidia-smi.
 	gotLiveFreeVRAM := false
 	if profile.Vendor == VendorNVIDIA {
-		smiCmd := exec.CommandContext(ctx, "nvidia-smi", "--query-gpu=memory.total,memory.free,temperature.gpu,power.draw", "--format=csv,noheader,nounits")
+		smiCmd := exec.CommandContext(ctx, "nvidia-smi", "--query-gpu=memory.total,memory.free,temperature.gpu,power.draw,driver_version", "--format=csv,noheader,nounits")
 		smiOut, smiErr := smiCmd.Output()
 		if smiErr == nil {
 			if metrics, ok := parseNvidiaSMIWindows(string(smiOut)); ok {
@@ -300,6 +300,9 @@ func ProbeHardware(ctx context.Context) (GPUProfile, error) {
 				}
 				profile.TemperatureC = metrics.tempC
 				profile.PowerUsageW = metrics.powerW
+				if metrics.driverVersion != "" {
+					profile.DriverVersion = metrics.driverVersion
+				}
 			}
 		}
 	}

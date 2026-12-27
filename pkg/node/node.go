@@ -53,8 +53,8 @@ type NodeConfig struct {
 	ShellAllowlist                  []string // Explicit peer IDs allowed to execute shell commands
 	AllowUnsolicitedChunks          bool     // Explicit opt-in for unsolicited OnChunkReceived disk writes (default false = fail-closed)
 	MaxUnsolicitedChunkBytesPerPeer int64    // Per-peer byte cap for unsolicited chunk writes (default 64 MiB)
-	AllowPublicBlobFetch            bool     // Allow any connected peer to fetch blobs via OnChunkRequest
-	BlobFetchAllowlist              []string // Explicit peer IDs allowed to fetch blobs when AllowPublicBlobFetch is false
+	AllowPublicBlobFetch            bool     // Allow any connected peer to fetch blobs via OnChunkRequest when BlobFetchAllowlist is empty
+	BlobFetchAllowlist              []string // Explicit peer IDs allowed to fetch blobs; when non-empty, restricts fetches exclusively to listed peers regardless of AllowPublicBlobFetch
 }
 
 type pendingShellResult struct {
@@ -100,9 +100,10 @@ type Node struct {
 	incomingJobSlots  chan struct{}
 	gpuManager        *gpu.Manager
 
-	started bool
-	closed  bool
-	ctx     context.Context
+	started      bool
+	closed       bool
+	reconnectSeq uint64
+	ctx          context.Context
 	cancel  context.CancelFunc
 }
 
@@ -415,10 +416,15 @@ func (n *Node) bindIncomingPeerConnection(pc *transport.PeerConnection) {
 	pc.SetOnChunkRequest(func(chunkID string) {
 		n.mu.RLock()
 		allowPublic := n.cfg.AllowPublicBlobFetch
+		hasAllowlist := len(n.blobFetchAllowed) > 0
 		_, inAllowlist := n.blobFetchAllowed[peerID]
 		_, wildcard := n.blobFetchAllowed["*"]
 		n.mu.RUnlock()
-		if !allowPublic && !inAllowlist && !wildcard {
+		authorized := allowPublic
+		if hasAllowlist {
+			authorized = inAllowlist || wildcard
+		}
+		if !authorized {
 			_ = pc.SendChunkError(chunkID, "blob fetch not authorized")
 			return
 		}
@@ -1111,6 +1117,8 @@ func (n *Node) ReconnectSignaling(ctx context.Context, newURL string) error {
 		return errors.New("node is closed")
 	}
 
+	n.reconnectSeq++
+	seq := n.reconnectSeq
 	oldSig := n.signaling
 	n.signaling = nil
 	n.fleetNodes = make(map[string]bool)
@@ -1182,32 +1190,34 @@ func (n *Node) ReconnectSignaling(ctx context.Context, newURL string) error {
 		}
 		return errors.New("node is closed")
 	}
-	if n.cfg.SignalingURL != newURL {
+	if n.reconnectSeq != seq || n.cfg.SignalingURL != newURL {
 		if sigClient != nil {
 			_ = sigClient.Close()
 		}
 		return errors.New("signaling reconnect superseded")
 	}
-	if err != nil {
+	if sigClient != nil {
+		n.signaling = sigClient
 		if n.transport != nil {
+			n.transport.SetSignalingClient(sigClient)
+			if sigTURNs := sigClient.TURNServers(); len(sigTURNs) > 0 {
+				turns := make([]transport.TURNServerConfig, 0, len(sigTURNs))
+				for _, ts := range sigTURNs {
+					turns = append(turns, transport.TURNServerConfig{
+						URL:        ts.URL,
+						Username:   ts.Username,
+						Credential: ts.Credential,
+					})
+				}
+				n.transport.SetDynamicTURNServers(turns)
+			}
+		}
+	}
+	if err != nil {
+		if sigClient == nil && n.transport != nil {
 			n.transport.SetSignalingClient(nil)
 		}
 		return fmt.Errorf("failed to connect to signaling hub: %w", err)
-	}
-	n.signaling = sigClient
-	if n.transport != nil {
-		n.transport.SetSignalingClient(sigClient)
-		if sigTURNs := sigClient.TURNServers(); len(sigTURNs) > 0 {
-			turns := make([]transport.TURNServerConfig, 0, len(sigTURNs))
-			for _, ts := range sigTURNs {
-				turns = append(turns, transport.TURNServerConfig{
-					URL:        ts.URL,
-					Username:   ts.Username,
-					Credential: ts.Credential,
-				})
-			}
-			n.transport.SetDynamicTURNServers(turns)
-		}
 	}
 	return nil
 }

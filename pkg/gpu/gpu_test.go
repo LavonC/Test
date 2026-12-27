@@ -279,6 +279,17 @@ func TestProbeParsers(t *testing.T) {
 		}
 	})
 
+	t.Run("nvidia-smi windows 5-column parses driver_version", func(t *testing.T) {
+		out := "8192, 6000, 55, 65.0, 560.94\n4096, 3000, 45, 25.5, [N/A]\n"
+		m, ok := parseNvidiaSMIWindows(out)
+		if !ok {
+			t.Fatal("expected parse success")
+		}
+		if m.totalMB != 8192 || m.freeMB != 6000 || m.tempC != 55 || m.powerW != 65.0 || m.driverVersion != "560.94" {
+			t.Fatalf("unexpected 5-column metrics: %+v", m)
+		}
+	})
+
 	t.Run("nvidia-smi windows handles [N/A] and blank lines", func(t *testing.T) {
 		out := "\n[N/A], [N/A], [N/A], [N/A]\n6141, 0, [N/A], [N/A]\n\n"
 		m, ok := parseNvidiaSMIWindows(out)
@@ -411,6 +422,60 @@ func TestExecuteTask_RelativeCheckpointResumeFromDifferentCWD(t *testing.T) {
 	}
 	if resp.ProcessedBatches != 47 {
 		t.Fatalf("expected checkpoint resume from step 42 + 5 batches = 47, got %d", resp.ProcessedBatches)
+	}
+}
+
+func TestExecuteTask_TaskTypeAllowlistAndPreemptFlushFailure(t *testing.T) {
+	storageDir := t.TempDir()
+	mgr, err := NewManager(ManagerConfig{
+		StorageDir: storageDir,
+	})
+	if err != nil {
+		t.Fatalf("NewManager failed: %v", err)
+	}
+	defer mgr.Close()
+
+	// 1. Unknown task_type is rejected explicitly.
+	badResp := mgr.ExecuteTask(context.Background(), GPUTaskRequest{
+		JobID: "bad-type-job",
+		Manifest: TaskCapsuleManifest{
+			TaskType: "bogus",
+		},
+	})
+	if badResp.Status != "rejected" || !strings.Contains(badResp.Error, "unsupported task_type") {
+		t.Fatalf("expected unsupported task_type rejection, got: %+v", badResp)
+	}
+
+	// 2. task_type "cuda" without SourceCode is still rejected with diagnostic message.
+	cudaResp := mgr.ExecuteTask(context.Background(), GPUTaskRequest{
+		JobID: "cuda-no-src",
+		Manifest: TaskCapsuleManifest{
+			TaskType: "cuda",
+		},
+	})
+	if cudaResp.Status != "rejected" || !strings.Contains(cudaResp.DiagnosticMessage, "native CUDA/HIP compilation/execution is not implemented") {
+		t.Fatalf("expected cuda rejection diagnostic, got: %+v", cudaResp)
+	}
+
+	// 3. Preemption where checkpoint flush fails sets ExitCode = -1 and non-empty Error.
+	blockerPath := filepath.Join(storageDir, "checkpoints", "preempt-flush-fail")
+	if err := os.MkdirAll(filepath.Dir(blockerPath), 0755); err != nil {
+		t.Fatalf("MkdirAll failed: %v", err)
+	}
+	if err := os.WriteFile(blockerPath, []byte("not-a-directory"), 0644); err != nil {
+		t.Fatalf("WriteFile blocker failed: %v", err)
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	failResp := mgr.ExecuteTask(canceledCtx, GPUTaskRequest{
+		JobID: "preempt-flush-fail",
+		Manifest: TaskCapsuleManifest{
+			TaskType:     "training",
+			TotalBatches: 10,
+		},
+	})
+	if failResp.Status != "preempted" || failResp.ExitCode != -1 || failResp.Error == "" || failResp.CheckpointBlob != "" {
+		t.Fatalf("expected preempted ExitCode=-1 with error and empty checkpoint on flush failure, got: %+v", failResp)
 	}
 }
 

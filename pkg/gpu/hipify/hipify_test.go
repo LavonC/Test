@@ -274,12 +274,13 @@ int main() {
 
 func TestAnalyzeCUDASource_AdditionalBlockers(t *testing.T) {
 	cases := []struct {
-		name      string
-		src       string
-		wantPTX   bool
-		wantWarp  bool
-		wantLib   bool
-		wantRDNA  bool
+		name        string
+		src         string
+		wantPTX     bool
+		wantWarp    bool
+		wantLib     bool
+		wantRDNA    bool
+		wantWarning bool
 	}{
 		{
 			name:    "__asm__",
@@ -304,10 +305,10 @@ func TestAnalyzeCUDASource_AdditionalBlockers(t *testing.T) {
 			wantRDNA: true,
 		},
 		{
-			name:     "32-bit full warp mask",
-			src:      `__global__ void k() { unsigned m = 0xFFFFFFFF; (void)m; }`,
-			wantWarp: true,
-			wantRDNA: true,
+			name:        "32-bit full warp mask",
+			src:         `__global__ void k() { unsigned m = 0xFFFFFFFF; (void)m; }`,
+			wantWarning: true,
+			wantRDNA:    true,
 		},
 		{
 			name:    "cublasLt.h",
@@ -334,7 +335,24 @@ func TestAnalyzeCUDASource_AdditionalBlockers(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			rep := AnalyzeCUDASource(tc.src)
-			if rep.TargetAMDSupported {
+			if tc.wantWarning {
+				if !rep.TargetAMDSupported {
+					t.Fatalf("expected TargetAMDSupported=true for warning-only case %s", tc.name)
+				}
+				if rep.IsPortable {
+					t.Fatalf("expected IsPortable=false when warning emitted for %s", tc.name)
+				}
+				foundWarn := false
+				for _, iss := range rep.Issues {
+					if iss.Severity == SeverityWarning {
+						foundWarn = true
+						break
+					}
+				}
+				if !foundWarn {
+					t.Fatalf("expected SeverityWarning issue for %s, got %+v", tc.name, rep.Issues)
+				}
+			} else if rep.TargetAMDSupported {
 				t.Fatalf("expected TargetAMDSupported=false for %s", tc.name)
 			}
 			if rep.HasInlinePTX != tc.wantPTX || rep.HasWarpAssumptions != tc.wantWarp || rep.HasProprietaryLibs != tc.wantLib {

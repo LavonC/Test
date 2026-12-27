@@ -870,6 +870,37 @@ function refreshCurrentPageInPlace() {
       badge.className = `px-2.5 py-1 rounded-full font-medium ${state.hostMeta.dockerAvailable ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700'}`;
       badge.textContent = `Local Docker: ${state.hostMeta.dockerAvailable ? 'Active' : 'Unavailable'}`;
     }
+    const remotePeerIds = state.nodes.filter(n => !n.isLocal).map(n => n.id);
+    const sbSel = document.getElementById('sbTargetPeer');
+    if (sbSel) {
+      const desired = [{ value: 'local', label: 'local (This Node)' }, ...remotePeerIds.map(id => ({ value: id, label: id }))];
+      const currentVals = Array.from(sbSel.options).map(o => o.value);
+      const desiredVals = desired.map(o => o.value);
+      if (currentVals.length !== desiredVals.length || currentVals.some((v, i) => v !== desiredVals[i])) {
+        const prev = sbSel.value || state.sandbox.targetPeer;
+        sbSel.innerHTML = desired.map(o => `<option value="${escapeHtml(o.value)}">${escapeHtml(o.label)}</option>`).join('');
+        const nextVal = desiredVals.includes(prev) ? prev : 'local';
+        sbSel.value = nextVal;
+        state.sandbox.targetPeer = nextVal;
+      }
+    }
+    const shSel = document.getElementById('shellTargetPeer');
+    if (shSel) {
+      const desired = [
+        { value: 'local', label: 'local' },
+        { value: 'all', label: 'all (Connected Peers)' },
+        ...remotePeerIds.map(id => ({ value: id, label: id })),
+      ];
+      const currentVals = Array.from(shSel.options).map(o => o.value);
+      const desiredVals = desired.map(o => o.value);
+      if (currentVals.length !== desiredVals.length || currentVals.some((v, i) => v !== desiredVals[i])) {
+        const prev = shSel.value || state.sandbox.shellPeer;
+        shSel.innerHTML = desired.map(o => `<option value="${escapeHtml(o.value)}">${escapeHtml(o.label)}</option>`).join('');
+        const nextVal = desiredVals.includes(prev) ? prev : 'local';
+        shSel.value = nextVal;
+        state.sandbox.shellPeer = nextVal;
+      }
+    }
   } else if (page === 'gpu') refreshGpuInPlace();
   else if (page === 'worker') refreshWorkerInPlace();
   else if (page === 'tasks') refreshTasksInPlace();
@@ -1264,12 +1295,25 @@ function buildTopologyInspectorHtml(selected) {
   `;
 }
 
+function topologySignature(selected) {
+  const lastPing = selected ? state.peerPingResults[selected.id] : null;
+  const nodeSig = state.nodes.map(n => `${n.id}:${n.status}:${n.connectedP2P ? 1 : 0}:${n.transport}:${n.rttMs}`).join('|');
+  const selSig = selected
+    ? `${selected.id}:${selected.bytesSent}:${selected.bytesReceived}:${selected.blobs}:${selected.vramUsed}:${selected.vramTotal}:${selected.gpuModel}`
+    : '';
+  const pingSig = lastPing ? `${lastPing.ok ? 1 : 0}:${lastPing.message}` : '';
+  return `${state.topoViewMode}#${selSig}#${state.coordStatus.directPeersCount}:${state.coordStatus.relayedPeersCount}#${nodeSig}#${pingSig}`;
+}
+
 function refreshTopologyInPlace() {
   const svg = document.getElementById('topoSvg');
   const inspector = document.getElementById('topoInspector');
   const caption = document.getElementById('topoCaption');
   const selected = state.nodes.find(n => n.id === state.selectedTopoNodeId) || state.nodes[0];
   if (!svg || !selected) return;
+  const sig = topologySignature(selected);
+  if (svg.dataset.sig === sig) return;
+  svg.dataset.sig = sig;
   svg.innerHTML = buildTopologySvgContent(selected);
   if (inspector) inspector.innerHTML = buildTopologyInspectorHtml(selected);
   if (caption) {
@@ -1302,7 +1346,7 @@ function renderTopology(container) {
         </div>
 
         <div class="relative w-full h-[420px] my-auto">
-          <svg id="topoSvg" viewBox="0 0 600 420" class="w-full h-full">
+          <svg id="topoSvg" viewBox="0 0 600 420" class="w-full h-full" data-sig="${escapeHtml(topologySignature(selected))}">
             ${buildTopologySvgContent(selected)}
           </svg>
         </div>
@@ -1498,11 +1542,11 @@ async function runSandboxCode() {
     } else {
       showToast(`Container job ${res.job_id || ''} completed in ${res.duration_ms}ms`);
     }
-    await syncBackend();
   } catch (err) {
     sb.result = { exit_code: -1, error: err.message };
     showToast(`Container execution failed: ${err.message}`, 'error');
   } finally {
+    await syncBackend(true);
     sb.running = false;
     if (state.currentPage === 'sandbox') renderCurrentPageOnly();
   }
@@ -2058,9 +2102,8 @@ function renderCreateTask(container) {
               <input id="ctBatches" type="number" min="1" max="500" value="${f.batches}" class="w-full px-3 py-2 rounded-lg border border-slate-200 font-mono-code" />
             </div>
           </div>
-          <div>
-            <label class="block font-semibold text-slate-700 mb-1.5">Optional CUDA/HIP Source for Pre-flight Check</label>
-            <textarea id="ctGpuSource" rows="5" spellcheck="false" placeholder="Optional .cu source..." class="w-full p-3 rounded-lg border border-slate-200 bg-slate-50 font-mono-code">${escapeHtml(f.gpuSourceCode)}</textarea>
+          <div class="rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-amber-900">
+            Tier 3 runs simulated pure-Go ONNX capsules (<code class="font-mono-code">Simulated: true</code>). For CUDA/HIP portability analysis, use the <strong>GPU Compute &rarr; HIPIFY</strong> tab.
           </div>
         `}
 
@@ -2103,7 +2146,7 @@ async function submitCreatedTask() {
         body: JSON.stringify({
           title: f.title || '',
           task_type: f.gpuTaskType || 'inference',
-          source_code: f.gpuSourceCode || '',
+          source_code: '',
           batches: Number(f.batches) || 10,
         }),
       });
@@ -2119,6 +2162,7 @@ async function submitCreatedTask() {
     }
   } catch (err) {
     showToast('Task dispatch failed: ' + err.message, 'error');
+    await syncBackend(true);
   }
 }
 
@@ -2542,8 +2586,8 @@ function renderAttribution(container) {
     <div class="bg-white rounded-xl border border-slate-200 p-6 space-y-3 max-w-2xl text-xs text-slate-600">
       <h2 class="text-sm font-bold text-slate-900">UniCompute Control Room Architecture</h2>
       <p>Objective 1 provides Ed25519 challenge-response signaling, DTLS fingerprint binding, WebRTC DataChannel transport with disk-backed chunk streaming, and SHA-256 sharded CAS storage.</p>
-      <p>Objective 2 provides rootless Docker code execution (<code class="font-mono-code">/api/code/run</code>) and opt-in authenticated remote shell (<code class="font-mono-code">/api/shell/exec</code>) with peer allowlists (<code class="font-mono-code">/api/worker/settings</code>).</p>
-      <p>Objective 3 provides hardware GPU probing, activity watchdog governance, HIPIFY CUDA-to-HIP analysis/translation (<code class="font-mono-code">/api/gpu/hipify</code>), and sandboxed task execution (<code class="font-mono-code">/api/gpu/run</code>).</p>
+      <p>Objective 2 provides hardened Docker OCI code execution (<code class="font-mono-code">/api/code/run</code>) and opt-in authenticated remote shell (<code class="font-mono-code">/api/shell/exec</code>) with peer allowlists (<code class="font-mono-code">/api/worker/settings</code>).</p>
+      <p>Objective 3 provides hardware GPU probing, activity watchdog governance, HIPIFY CUDA-to-HIP analysis/translation (<code class="font-mono-code">/api/gpu/hipify</code>), and the pure-Go simulated ONNX runner (<code class="font-mono-code">/api/gpu/run</code>, <code class="font-mono-code">Simulated: true</code>).</p>
     </div>
   `;
 }

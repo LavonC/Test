@@ -26,7 +26,7 @@ This guide covers prerequisites, static CGO-free compilation, firewall configura
 
 UniCompute follows a 5-objective architecture separating a lightweight WSS control plane (`unicompute-coordinator`) from symmetric DTLS 1.2 WebRTC peers (`unicompute-node`, `unicompute-gui`):
 
-- **O1 — P2P Transport & NAT Traversal (Live)**: `pion/webrtc/v4` + `pion/dtls/v3` + `pion/ice/v4` + `pion/stun/v3` + `pion/turn/v4`, dual-stack STUN, RFC 6598 CGNAT detection, virtual NIC pruning, early trickle-ICE candidate buffering, Ed25519 TOFU signaling with optional `-pinned-keys`, 16 MiB SCTP receive buffer, and embedded TURN (`pkg/relay/turn.go` with `-turn-min-port`/`-turn-max-port`).
+- **O1 — P2P Transport & NAT Traversal (Live)**: `pion/webrtc/v4` + `pion/dtls/v3` + `pion/ice/v4` + `pion/stun/v4` + `pion/turn/v5`, dual-stack STUN, RFC 6598 CGNAT detection, virtual NIC pruning, early trickle-ICE candidate buffering, Ed25519 TOFU signaling with optional `-pinned-keys`, 16 MiB SCTP receive buffer, and embedded TURN (`pkg/relay/turn.go` with `-turn-min-port`/`-turn-max-port`).
 - **O2 — Multi-Tier CPU Sandboxing (Tier 2 Live)**: hardened Docker OCI containers (`gcc:14` `512m` for C/C++, `python:3.13-slim` `256m` for Python, `--pull=never`, `--network none`, `--ipc=none`, `--read-only`, `--cap-drop ALL`, `--security-opt no-new-privileges:true`, `--pids-limit 64`, `--ulimit fsize=16777216:16777216`, `--user 65534:65534`, `OwnerID`-scoped orphan reaping) and allowlist-gated remote shell with OS process-tree teardown. *(Planned: Tier 1 Wasmtime/Pyodide, gVisor `runsc`, Win32 AppContainer.)*
 - **O3 — GPU Acceleration & Governance (Partial / Simulated)**: `nvidia-smi` / `rocm-smi` / `/sys/class/drm` hardware probing on Linux, 50 ms battery & user-activity watchdog, `nice 19` priority via `syscall.Setpriority` (plus `BuildSystemdRunArgs` helper for cgroups v2 user scopes), static CUDA-to-HIP analyzer & translator (`hipify-clang` + builtin fallback), and **pure-Go simulated ONNX runner (`Simulated: true`)** with SHA-256 checkpoint persistence. *(Planned: native out-of-process ONNX Runtime worker, P2P GPU RPC.)*
 - **O4 — Encrypted `RS(6,3)` Storage (Local Live)**: content-addressed disk vault (`pkg/blobstore`) with SHA-256 scrub, `reservedBytes` quota enforcement, startup `tmp/` sweep, and fail-closed unsolicited chunk pushes (`-allow-unsolicited-chunks` default `false`, capped at 64 MiB/peer). *(Planned: FastCDC + client-side AES-256-GCM with cross-user MLE disabled, `RS(6,3)` dispersal, Startup Safemode, key-free lazy repair.)*
@@ -145,7 +145,7 @@ Ensure IPv4 forwarding is enabled for Docker bridges (`sudo sysctl -w net.ipv4.i
 ```bash
 git clone https://github.com/unicompute/obj1.git UniComputeOBJ1
 cd UniComputeOBJ1
-go version   # Requires Go 1.27 (matching go.mod)
+go version   # Requires Go 1.27.5 (matching go.mod)
 ```
 
 ---
@@ -338,7 +338,7 @@ Run the entire sample matrix automatically against live Docker containers:
 go run ./cmd/test-samples -run-docker
 ```
 
-Any `.py`, `.c`, `.cpp`, `.cc`, `.cu`, or `.json` file placed under `samples/` is automatically discovered by the GUI `/api/samples` endpoint.
+Any `.py`, `.c`, `.cpp`, `.cc`, `.cu`, `.json`, or `.txt` file placed under `samples/` is automatically discovered by the GUI `/api/samples` endpoint.
 
 ---
 
@@ -420,5 +420,5 @@ sudo journalctl -u unicompute-node.service -f
 1. **Docker permission denied**: run `sudo usermod -aG docker "$USER" && newgrp docker` and verify `docker ps`.
 2. **Docker image missing (`--pull=never`)**: run `docker pull gcc:14 && docker pull python:3.13-slim`.
 3. **Peer connection timeout**: check UFW/iptables UDP rules; behind symmetric CGNAT, configure an external TURN server via `-turn` or host `unicompute-coordinator` with `-turn -public-ip <IP> -turn-min-port 49152 -turn-max-port 49252` and `UNICOMPUTE_TURN_SECRET`.
-4. **Go version error**: install Go `1.27.5` from `https://go.dev/dl/` (matching `go 1.27` in `go.mod`).
+4. **Go version error**: install Go `1.27.5` from `https://go.dev/dl/` (matching `go 1.27.5` in `go.mod`).
 5. **Render free-tier cold starts & no UDP TURN**: free instances spin down after 15 minutes of inactivity and cannot proxy UDP TURN traffic.

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -87,7 +88,9 @@ func ValidateID(id string) error {
 	return nil
 }
 
-func normalizeID(id string) (string, error) {
+// NormalizeID validates a blob ID and lowercases valid 64-character hex SHA-256 IDs.
+// Non-64-character IDs must already be lowercase to prevent case-collision ambiguities.
+func NormalizeID(id string) (string, error) {
 	if err := ValidateID(id); err != nil {
 		return "", err
 	}
@@ -160,7 +163,7 @@ func (s *DiskBlobStore) loadChecksums() {
 		return
 	}
 	for id, sum := range loaded {
-		if norm, err := normalizeID(id); err == nil && len(sum) == 64 && IsHex(sum) {
+		if norm, err := NormalizeID(id); err == nil && len(sum) == 64 && IsHex(sum) {
 			s.checksums[norm] = strings.ToLower(sum)
 		}
 	}
@@ -208,7 +211,7 @@ func (s *DiskBlobStore) scanExisting() error {
 		if d.IsDir() {
 			return nil
 		}
-		id, err := normalizeID(d.Name())
+		id, err := NormalizeID(d.Name())
 		if err != nil {
 			return nil
 		}
@@ -277,7 +280,7 @@ func (s *DiskBlobStore) resolveBlobPath(id string) string {
 // Put writes data atomically from reader to store. If id matches a SHA256 hex string,
 // it validates that the content hash matches id.
 func (s *DiskBlobStore) Put(id string, r io.Reader) (int64, error) {
-	normID, err := normalizeID(id)
+	normID, err := NormalizeID(id)
 	if err != nil {
 		return 0, err
 	}
@@ -420,7 +423,16 @@ func (s *DiskBlobStore) Put(id string, r io.Reader) (int64, error) {
 	s.usedBytes += written
 	if len(id) != 64 || !isHex(id) {
 		s.checksums[id] = calculatedHash
-		_ = s.saveChecksumsLocked()
+		if err := s.saveChecksumsLocked(); err != nil {
+			delete(s.checksums, id)
+			s.usedBytes -= written
+			if s.usedBytes < 0 {
+				s.usedBytes = 0
+			}
+			delete(s.blobs, id)
+			_ = os.Remove(targetPath)
+			return 0, fmt.Errorf("failed to persist checksums: %w", err)
+		}
 	}
 
 	return written, nil
@@ -428,7 +440,7 @@ func (s *DiskBlobStore) Put(id string, r io.Reader) (int64, error) {
 
 // Get returns a reader for the requested blob ID.
 func (s *DiskBlobStore) Get(id string) (io.ReadCloser, error) {
-	normID, err := normalizeID(id)
+	normID, err := NormalizeID(id)
 	if err != nil {
 		return nil, err
 	}
@@ -457,7 +469,7 @@ func (s *DiskBlobStore) Get(id string) (io.ReadCloser, error) {
 
 // Has checks if a blob exists in store.
 func (s *DiskBlobStore) Has(id string) bool {
-	normID, err := normalizeID(id)
+	normID, err := NormalizeID(id)
 	if err != nil {
 		return false
 	}
@@ -475,7 +487,7 @@ func (s *DiskBlobStore) Has(id string) bool {
 
 // Delete removes a blob from store and reclaims quota.
 func (s *DiskBlobStore) Delete(id string) error {
-	normID, err := normalizeID(id)
+	normID, err := NormalizeID(id)
 	if err != nil {
 		return err
 	}
@@ -511,14 +523,16 @@ func (s *DiskBlobStore) Delete(id string) error {
 	delete(s.blobs, id)
 	if _, ok := s.checksums[id]; ok {
 		delete(s.checksums, id)
-		_ = s.saveChecksumsLocked()
+		if err := s.saveChecksumsLocked(); err != nil {
+			log.Printf("[WARN] blobstore failed to persist checksums after deleting %s: %v", id, err)
+		}
 	}
 	return nil
 }
 
 // Stat returns metadata about a stored blob.
 func (s *DiskBlobStore) Stat(id string) (BlobInfo, error) {
-	normID, err := normalizeID(id)
+	normID, err := NormalizeID(id)
 	if err != nil {
 		return BlobInfo{}, err
 	}
@@ -556,7 +570,7 @@ func (s *DiskBlobStore) List() ([]BlobInfo, error) {
 
 // Verify checks the cryptographic integrity of a stored blob against its SHA-256 hash.
 func (s *DiskBlobStore) Verify(id string) (bool, error) {
-	normID, err := normalizeID(id)
+	normID, err := NormalizeID(id)
 	if err != nil {
 		return false, err
 	}
@@ -616,6 +630,9 @@ func (s *DiskBlobStore) Scrub() ([]string, error) {
 	var corruptIDs []string
 	for _, id := range ids {
 		valid, err := s.Verify(id)
+		if err != nil && (errors.Is(err, ErrBlobNotFound) || (os.IsNotExist(err) && !s.Has(id))) {
+			continue
+		}
 		if err != nil || !valid {
 			s.mu.Lock()
 			if info, ok := s.blobs[id]; ok {

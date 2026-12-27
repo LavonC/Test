@@ -14,6 +14,8 @@ import (
 	"io"
 	"math"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/pion/webrtc/v4"
 	"github.com/unicompute/obj1/pkg/instrumentation"
 	"github.com/unicompute/obj1/pkg/protocol"
@@ -2092,6 +2095,51 @@ func TestManager_DTLSTranscriptDomainSeparation(t *testing.T) {
 	if err := mgrB.verifyAndPinDTLS("dom-A", "sess-1", "offer", signedForC); err == nil {
 		t.Fatalf("expected DTLS verification to reject signature bound to different target peer")
 	}
+	// SDP signed with "answer" must be rejected by handleOffer (both untampered and tampered Type).
+	signedAsAnswer, err := mgrA.signSDPPayload("dom-B", "sess-ans", "answer", offer.SDP)
+	if err != nil {
+		t.Fatalf("signSDPPayload answer failed: %v", err)
+	}
+	if err := mgrB.handleOffer("dom-A", signedAsAnswer); err == nil {
+		t.Fatalf("expected handleOffer to reject SDP signed as answer")
+	}
+	tamperedOffer := signedAsAnswer
+	tamperedOffer.Type = "offer"
+	if err := mgrB.handleOffer("dom-A", tamperedOffer); err == nil {
+		t.Fatalf("expected handleOffer to reject SDP signed as answer even when Type field is spoofed to offer")
+	}
+	tamperedEmpty := signedAsAnswer
+	tamperedEmpty.Type = ""
+	if err := mgrB.handleOffer("dom-A", tamperedEmpty); err == nil {
+		t.Fatalf("expected handleOffer to reject SDP signed as answer even when Type field is empty")
+	}
+	// Symmetric check: SDP signed with "offer" must be rejected by handleAnswer.
+	pcB, err := mgrB.api.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatalf("NewPeerConnection B failed: %v", err)
+	}
+	defer pcB.Close()
+	mgrB.mu.Lock()
+	mgrB.connections["sess-ans-check"] = newPeerConnection("sess-ans-check", "dom-B", "dom-A", pcB, nil)
+	mgrB.mu.Unlock()
+	signedAsOffer, err := mgrA.signSDPPayload("dom-B", "sess-ans-check", "offer", offer.SDP)
+	if err != nil {
+		t.Fatalf("signSDPPayload offer failed: %v", err)
+	}
+	if err := mgrB.handleAnswer("dom-A", signedAsOffer); err == nil {
+		t.Fatalf("expected handleAnswer to reject SDP signed as offer")
+	}
+	tamperedAnswer := signedAsOffer
+	tamperedAnswer.Type = "answer"
+	if err := mgrB.handleAnswer("dom-A", tamperedAnswer); err == nil {
+		t.Fatalf("expected handleAnswer to reject SDP signed as offer even when Type field is spoofed to answer")
+	}
+	tamperedAnswerEmpty := signedAsOffer
+	tamperedAnswerEmpty.Type = ""
+	if err := mgrB.handleAnswer("dom-A", tamperedAnswerEmpty); err == nil {
+		t.Fatalf("expected handleAnswer to reject SDP signed as offer even when Type field is empty")
+	}
+	mgrB.removeSession("dom-A", "sess-ans-check")
 	// Valid transcript must succeed and persist peer_keys.json.
 	if err := mgrB.verifyAndPinDTLS("dom-A", "sess-1", "offer", signedForB); err != nil {
 		t.Fatalf("expected valid domain-separated transcript to pass, got: %v", err)
@@ -2176,5 +2224,232 @@ func TestClose_NoDeadlockWithActiveCallbacks(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatalf("Manager.Close() deadlocked with active callbacks")
+	}
+}
+
+func TestHandleChunkMessage_ConcurrentWaiterNilTmpFile(t *testing.T) {
+	tmpDir := t.TempDir()
+	conn := newPeerConnection("sess-conc-waiter", "local", "remote", nil, nil)
+	conn.chunkTempDir = tmpDir
+	defer conn.Close()
+
+	payload := []byte("concurrent-waiter-chunk-payload")
+	const chunkID = "conc-waiter-id"
+	waiterDone := make(chan string, 1)
+	waiterErr := make(chan error, 1)
+
+	// Simulate FetchChunkToFile / ReceiveChunk inserting an in-flight waiter (tmpFile == nil)
+	// while handleChunkMessage has released inFlightMu to execute OnUnsolicitedChunkStart.
+	conn.SetOnUnsolicitedChunkStart(func(id string, totalSize uint64) error {
+		conn.inFlightMu.Lock()
+		conn.inFlight[id] = &inFlightChunk{
+			chunkID:      id,
+			totalSize:    0, // also exercises totalSize reconciliation
+			doneCh:       waiterDone,
+			errCh:        waiterErr,
+			hasWaiter:    true,
+			createdAt:    time.Now(),
+			lastActivity: time.Now(),
+		}
+		conn.inFlightMu.Unlock()
+		return nil
+	})
+
+	frame := buildTestChunkFrame(protocol.FlagStart|protocol.FlagEnd, 0, uint64(len(payload)), chunkID, payload)
+	conn.handleChunkMessage(frame)
+
+	select {
+	case err := <-waiterErr:
+		t.Fatalf("unexpected waiter error: %v", err)
+	case path := <-waiterDone:
+		defer os.Remove(path)
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("failed to read delivered chunk file: %v", err)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("payload mismatch: got %q, want %q", got, payload)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for chunk delivery to concurrent waiter")
+	}
+
+	t.Run("size mismatch rejects concurrent waiter cleanly", func(t *testing.T) {
+		mismatchDone := make(chan string, 1)
+		mismatchErr := make(chan error, 1)
+		const mismatchID = "conc-waiter-mismatch"
+		conn.SetOnUnsolicitedChunkStart(func(id string, totalSize uint64) error {
+			conn.inFlightMu.Lock()
+			conn.inFlight[id] = &inFlightChunk{
+				chunkID:      id,
+				totalSize:    uint64(len(payload)) + 10,
+				doneCh:       mismatchDone,
+				errCh:        mismatchErr,
+				hasWaiter:    true,
+				createdAt:    time.Now(),
+				lastActivity: time.Now(),
+			}
+			conn.inFlightMu.Unlock()
+			return nil
+		})
+		conn.handleChunkMessage(buildTestChunkFrame(protocol.FlagStart|protocol.FlagEnd, 0, uint64(len(payload)), mismatchID, payload))
+		select {
+		case err := <-mismatchErr:
+			if err == nil || !strings.Contains(err.Error(), "chunk size mismatch") {
+				t.Fatalf("expected chunk size mismatch error, got: %v", err)
+			}
+		case path := <-mismatchDone:
+			_ = os.Remove(path)
+			t.Fatal("expected mismatch error, not completed chunk")
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for mismatch error")
+		}
+		conn.inFlightMu.Lock()
+		_, stillPresent := conn.inFlight[mismatchID]
+		conn.inFlightMu.Unlock()
+		if stillPresent {
+			t.Fatal("expected mismatched in-flight entry to be cleaned up")
+		}
+	})
+}
+
+func TestVerifyAndPinDTLS_WSFallbackNoDeadlock(t *testing.T) {
+	pubA, privA, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey A failed: %v", err)
+	}
+	_, privB, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey B failed: %v", err)
+	}
+
+	mgrA, err := NewManager(Config{NodeID: "ws-peer-a", PrivateKey: privA}, nil, nil)
+	if err != nil {
+		t.Fatalf("NewManager A failed: %v", err)
+	}
+	defer mgrA.Close()
+
+	pcA, err := mgrA.api.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatalf("NewPeerConnection A failed: %v", err)
+	}
+	defer pcA.Close()
+	_, _ = pcA.CreateDataChannel("stream", nil)
+	offer, err := pcA.CreateOffer(nil)
+	if err != nil {
+		t.Fatalf("CreateOffer failed: %v", err)
+	}
+	signedOffer, err := mgrA.signSDPPayload("ws-peer-b", "sess-ws-fallback", "offer", offer.SDP)
+	if err != nil {
+		t.Fatalf("signSDPPayload failed: %v", err)
+	}
+	offerPayload, _ := json.Marshal(signedOffer)
+	offerEnv := protocol.Envelope{
+		Type:     protocol.MsgSDPOffer,
+		SenderID: "ws-peer-a",
+		TargetID: "ws-peer-b",
+		Payload:  offerPayload,
+	}
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	peerListServed := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/nodes" {
+			// Force immediate HTTP failure so QueryPeers must fall back to WS MsgPeerListRequest.
+			if hj, ok := w.(http.Hijacker); ok {
+				if netConn, _, err := hj.Hijack(); err == nil {
+					_ = netConn.Close()
+					return
+				}
+			}
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if r.URL.Path != "/ws" {
+			http.NotFound(w, r)
+			return
+		}
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+
+		chalPayload, _ := json.Marshal(protocol.ChallengePayload{Nonce: "test-nonce-ws"})
+		_ = ws.WriteJSON(protocol.Envelope{Type: protocol.MsgChallenge, SenderID: "coordinator", Payload: chalPayload})
+
+		var regEnv protocol.Envelope
+		if err := ws.ReadJSON(&regEnv); err != nil {
+			return
+		}
+		ackPayload, _ := json.Marshal(protocol.RegisterAckPayload{NodeID: "ws-peer-b"})
+		_ = ws.WriteJSON(protocol.Envelope{Type: protocol.MsgRegisterAck, SenderID: "coordinator", TargetID: "ws-peer-b", Payload: ackPayload})
+
+		// Immediately push MsgSDPOffer with NO prior MsgPeerJoined so peerKeys misses.
+		_ = ws.WriteJSON(offerEnv)
+
+		for {
+			var env protocol.Envelope
+			if err := ws.ReadJSON(&env); err != nil {
+				return
+			}
+			if env.Type == protocol.MsgPeerListRequest {
+				respPayload, _ := json.Marshal(protocol.PeerListPayload{
+					Nodes: []string{"ws-peer-a", "ws-peer-b"},
+					PublicKeys: map[string]string{
+						"ws-peer-a": hex.EncodeToString(pubA),
+					},
+				})
+				_ = ws.WriteJSON(protocol.Envelope{
+					Type:     protocol.MsgPeerListResponse,
+					SenderID: "coordinator",
+					TargetID: "ws-peer-b",
+					Payload:  respPayload,
+				})
+				select {
+				case peerListServed <- struct{}{}:
+				default:
+				}
+			}
+		}
+	}))
+	defer srv.Close()
+
+	mgrB, err := NewManager(Config{NodeID: "ws-peer-b", PrivateKey: privB}, nil, nil)
+	if err != nil {
+		t.Fatalf("NewManager B failed: %v", err)
+	}
+	defer mgrB.Close()
+
+	handled := make(chan error, 1)
+	sigReady := make(chan struct{})
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+	sigB, err := signaling.NewClientWithKey(wsURL, "ws-peer-b", privB, func(env protocol.Envelope) {
+		if env.Type == protocol.MsgSDPOffer {
+			<-sigReady
+			handled <- mgrB.HandleSignalingEnvelope(env)
+		}
+	})
+	if err != nil {
+		close(sigReady)
+		t.Fatalf("NewClientWithKey B failed: %v", err)
+	}
+	defer sigB.Close()
+	mgrB.SetSignalingClient(sigB)
+	close(sigReady)
+
+	select {
+	case err := <-handled:
+		if err != nil {
+			t.Fatalf("expected HandleSignalingEnvelope via WS fallback to succeed, got: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("deadlock detected waiting for HandleSignalingEnvelope during WS QueryPeers fallback")
+	}
+
+	select {
+	case <-peerListServed:
+	default:
+		t.Fatal("expected WS MsgPeerListRequest fallback to be exercised")
 	}
 }

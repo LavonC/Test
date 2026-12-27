@@ -1,4 +1,4 @@
-// Package relay provides standalone/legacy TURN and contributor relay servers.
+// Package relay provides standalone/legacy TURN relay server support.
 // EmbeddedTURN is not auto-invoked by transport.Manager.ConnectPeer.
 package relay
 
@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/pion/turn/v4"
+	"github.com/pion/turn/v5"
 )
 
 // TURNConfig holds settings for an embedded TURN server.
@@ -27,7 +27,7 @@ type TURNConfig struct {
 	MaxPort  uint16
 }
 
-// EmbeddedTURN wraps pion/turn/v4 for local and coordinator-embedded relay capabilities.
+// EmbeddedTURN wraps pion/turn/v5 for local and coordinator-embedded relay capabilities.
 type EmbeddedTURN struct {
 	mu     sync.Mutex
 	server *turn.Server
@@ -75,10 +75,15 @@ func NewEmbeddedTURN(cfg TURNConfig) (*EmbeddedTURN, error) {
 
 	turnServer, err := turn.NewServer(turn.ServerConfig{
 		Realm: cfg.Realm,
-		AuthHandler: func(username string, realm string, srcAddr net.Addr) ([]byte, bool) {
+		AuthHandler: func(ra *turn.RequestAttributes) (string, []byte, bool) {
+			if ra == nil {
+				return "", nil, false
+			}
+			username := ra.Username
+			realm := ra.Realm
 			// Check static configured users first
 			if pw, ok := cfg.Users[username]; ok {
-				return turn.GenerateAuthKey(username, realm, pw), true
+				return username, turn.GenerateAuthKey(username, realm, pw), true
 			}
 
 			// Support standard coturn-compatible REST credentials if secret is configured
@@ -90,12 +95,12 @@ func NewEmbeddedTURN(cfg TURNConfig) (*EmbeddedTURN, error) {
 						mac := hmac.New(sha1.New, []byte(cfg.Secret))
 						mac.Write([]byte(username))
 						pw := base64.StdEncoding.EncodeToString(mac.Sum(nil))
-						return turn.GenerateAuthKey(username, realm, pw), true
+						return username, turn.GenerateAuthKey(username, realm, pw), true
 					}
 				}
 			}
 
-			return nil, false
+			return "", nil, false
 		},
 		PacketConnConfigs: []turn.PacketConnConfig{
 			{

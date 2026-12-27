@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"maps"
 	mrand "math/rand"
 	"net"
@@ -42,6 +43,10 @@ var upgrader = websocket.Upgrader{
 		}
 		u, err := url.Parse(origin)
 		if err != nil {
+			return false
+		}
+		scheme := strings.ToLower(u.Scheme)
+		if scheme != "http" && scheme != "https" {
 			return false
 		}
 		return r.Host != "" && strings.EqualFold(u.Host, r.Host)
@@ -758,6 +763,7 @@ type Client struct {
 	reconnectCtx    context.Context
 	cancel          context.CancelFunc
 	sendQueue       chan []byte
+	inboundQueue    chan protocol.Envelope
 	closed          bool
 }
 
@@ -811,6 +817,7 @@ func newClientWithKey(wsURL string, nodeID string, privKey ed25519.PrivateKey, h
 		reconnectCtx:  ctx,
 		cancel:        cancel,
 		sendQueue:     make(chan []byte, 100),
+		inboundQueue:  make(chan protocol.Envelope, 128),
 	}
 	if len(authTokens) > 0 {
 		c.authToken = authTokens[0]
@@ -821,11 +828,13 @@ func newClientWithKey(wsURL string, nodeID string, privKey ed25519.PrivateKey, h
 			cancel()
 			return nil, err
 		}
+		go c.dispatchLoop()
 		go c.readLoop()
 		go c.writeLoop()
 		return c, err
 	}
 
+	go c.dispatchLoop()
 	go c.readLoop()
 	go c.writeLoop()
 	return c, nil
@@ -857,6 +866,8 @@ func (c *Client) connect() error {
 		return err
 	}
 	conn.SetReadLimit(256 * 1024)
+	stopClose := context.AfterFunc(c.reconnectCtx, func() { _ = conn.Close() })
+	defer stopClose()
 
 	// Read server-issued challenge nonce before registering
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
@@ -1030,6 +1041,25 @@ func (c *Client) readLoop() {
 		var env protocol.Envelope
 		if err := json.Unmarshal(msg, &env); err == nil {
 			c.processIncomingMetadata(env)
+			if c.handler != nil {
+				select {
+				case c.inboundQueue <- env:
+				case <-c.reconnectCtx.Done():
+					return
+				default:
+					log.Printf("[WARN] signaling inbound queue full for node %s; dropping %s from %s", c.nodeID, env.Type, env.SenderID)
+				}
+			}
+		}
+	}
+}
+
+func (c *Client) dispatchLoop() {
+	for {
+		select {
+		case <-c.reconnectCtx.Done():
+			return
+		case env := <-c.inboundQueue:
 			if c.handler != nil {
 				c.handler(env)
 			}
@@ -1350,6 +1380,8 @@ func (c *Client) Close() error {
 
 // URL returns the WebSocket URL the client connects to.
 func (c *Client) URL() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return c.url
 }
 

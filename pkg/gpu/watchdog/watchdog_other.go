@@ -16,10 +16,11 @@ import (
 const idleQueryMinInterval = 500 * time.Millisecond
 
 type platformState struct {
-	xprintidlePath string
-	lastIdleQuery  time.Time
-	lastIdleDur    time.Duration
-	lastIdleOK     bool
+	xprintidlePath     string
+	lastIdleQuery      time.Time
+	lastIdleDur        time.Duration
+	lastIdleOK         bool
+	sustainedIdleStart time.Time
 }
 
 func isInputTelemetrySupported() bool {
@@ -56,47 +57,96 @@ func (w *Watchdog) applyLinuxTick(now time.Time, onBattery bool, batteryPct uint
 	w.status.InputTelemetryAvailable = hasInputTelemetry
 	w.status.OnBattery = onBattery
 	w.status.BatteryPercent = batteryPct
+
+	var userActive bool
+	var sustainedIdleDuration time.Duration
 	if hasInputTelemetry {
 		w.status.UserIdleDuration = userIdle
-		w.status.UserActive = userIdle < w.cfg.UserActiveThreshold
+		userActive = userIdle < w.cfg.UserActiveThreshold
+		w.status.UserActive = userActive
+		if userActive {
+			w.lastActive = now
+			w.platform.sustainedIdleStart = time.Time{}
+		} else {
+			if w.platform.sustainedIdleStart.IsZero() {
+				w.platform.sustainedIdleStart = now
+			}
+			sustainedIdleDuration = now.Sub(w.platform.sustainedIdleStart)
+		}
 	} else {
 		w.status.UserIdleDuration = 0
 		w.status.UserActive = false
+		w.platform.sustainedIdleStart = time.Time{}
 	}
 
-	if onBattery && !w.cfg.IgnoreBattery {
+	if onBattery {
 		*acRestoredAt = time.Time{}
+	} else if acRestoredAt.IsZero() {
+		*acRestoredAt = now
+	}
+
+	shouldPause := false
+	targetState := StateRunning
+	if onBattery && !w.cfg.IgnoreBattery {
+		shouldPause = true
+		targetState = StatePausedBattery
+		pauseReason = "Host switched to battery power"
+	} else if hasInputTelemetry && userActive && !w.cfg.IgnoreUserActivity {
+		shouldPause = true
+		targetState = StatePausedUserActive
+		pauseReason = "User input detected (X11 activity)"
+	}
+
+	if shouldPause {
 		w.status.SustainedIdlePeriod = 0
-		if w.state == StateRunning {
-			w.state = StatePausedBattery
-			w.status.State = StatePausedBattery
-			w.status.LastPauseReason = "Host switched to battery power"
+		if w.status.State != targetState {
+			prevWasRunning := w.status.State == StateRunning
+			w.state = targetState
+			w.status.State = targetState
+			w.status.LastPauseReason = pauseReason
 			w.status.LastPauseTime = now
-			if w.onPause != nil {
-				return true, w.status.LastPauseReason, false, w.onPause, nil
+			if prevWasRunning && w.onPause != nil {
+				return true, pauseReason, false, w.onPause, nil
 			}
 		}
 		return false, "", false, nil, nil
 	}
 
-	if !onBattery && w.state == StatePausedBattery {
-		if acRestoredAt.IsZero() {
-			*acRestoredAt = now
+	if w.state == StateRunning {
+		w.status.State = StateRunning
+		w.status.SustainedIdlePeriod = sustainedIdleDuration
+		return false, "", false, nil, nil
+	}
+
+	acGraceElapsed := time.Duration(0)
+	if !onBattery && !acRestoredAt.IsZero() {
+		acGraceElapsed = now.Sub(*acRestoredAt)
+	}
+	acReady := w.cfg.IgnoreBattery || (!onBattery && acGraceElapsed >= w.cfg.ResumeGracePeriod)
+	idleReady := !hasInputTelemetry || w.cfg.IgnoreUserActivity || (!userActive && sustainedIdleDuration >= w.cfg.ResumeGracePeriod)
+
+	if hasInputTelemetry && !w.cfg.IgnoreUserActivity {
+		if !w.cfg.IgnoreBattery && !onBattery && acGraceElapsed < sustainedIdleDuration {
+			w.status.SustainedIdlePeriod = acGraceElapsed
+		} else {
+			w.status.SustainedIdlePeriod = sustainedIdleDuration
 		}
-		elapsed := now.Sub(*acRestoredAt)
-		w.status.SustainedIdlePeriod = elapsed
-		if elapsed >= w.cfg.ResumeGracePeriod {
-			w.state = StateRunning
-			w.status.State = StateRunning
-			*acRestoredAt = time.Time{}
-			if w.onResume != nil {
-				return false, "", true, nil, w.onResume
-			}
+	} else if !onBattery {
+		w.status.SustainedIdlePeriod = acGraceElapsed
+	} else {
+		w.status.SustainedIdlePeriod = 0
+	}
+
+	if acReady && idleReady {
+		w.state = StateRunning
+		w.status.State = StateRunning
+		if w.onResume != nil {
+			return false, "", true, nil, w.onResume
 		}
 		return false, "", false, nil, nil
 	}
 
-	*acRestoredAt = time.Time{}
+	w.status.State = w.state
 	return false, "", false, nil, nil
 }
 

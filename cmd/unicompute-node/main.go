@@ -44,7 +44,7 @@ func run() error {
 	shellAllowlist := flag.String("shell-allowlist", "", "Comma-separated peer IDs allowed to execute remote shell commands")
 	allowUnsolicitedChunks := flag.Bool("allow-unsolicited-chunks", false, "Allow peers to push unsolicited chunks to local storage (capped at 64 MiB/peer)")
 	allowBlobFetch := flag.Bool("allow-blob-fetch", true, "Allow connected peers to fetch blobs from this node")
-	blobAllowlist := flag.String("blob-allowlist", "", "Comma-separated peer IDs allowed to fetch blobs when -allow-blob-fetch is false")
+	blobAllowlist := flag.String("blob-allowlist", "", "Comma-separated peer IDs allowed to fetch blobs (restricts blob fetches exclusively to listed peers)")
 	stunServer := flag.String("stun", "stun.l.google.com:19302", "STUN server address (comma-separated for multiple)")
 	stunServer6 := flag.String("stun6", "stun.l.google.com:19302", "IPv6 STUN server address (comma-separated for multiple)")
 	turnServer := flag.String("turn", "", "TURN server address (e.g., turn:relay.example.com:3478, comma-separated for multiple)")
@@ -150,6 +150,12 @@ func run() error {
 			}
 		}
 	}
+	effectiveAllowPublicBlobFetch := *allowBlobFetch
+	if len(blobAllow) > 0 {
+		effectiveAllowPublicBlobFetch = false
+	} else if effectiveAllowPublicBlobFetch {
+		log.Println("[INFO] Public blob fetch enabled without -blob-allowlist; any connected peer may fetch stored blobs")
+	}
 
 	quotaBytes := *quotaGB * 1024 * 1024 * 1024
 	n, err := node.NewNode(node.NodeConfig{
@@ -166,7 +172,7 @@ func run() error {
 		ShellAllowlist:                  shellList,
 		AllowUnsolicitedChunks:          *allowUnsolicitedChunks,
 		MaxUnsolicitedChunkBytesPerPeer: node.DefaultMaxUnsolicitedChunkBytesPerPeer,
-		AllowPublicBlobFetch:            *allowBlobFetch,
+		AllowPublicBlobFetch:            effectiveAllowPublicBlobFetch,
 		BlobFetchAllowlist:              blobAllow,
 	})
 	if err != nil {

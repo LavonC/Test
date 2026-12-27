@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -31,6 +32,7 @@ import (
 	"github.com/unicompute/obj1/pkg/nat"
 	"github.com/unicompute/obj1/pkg/node"
 	"github.com/unicompute/obj1/pkg/remoteshell"
+	"github.com/unicompute/obj1/pkg/transport"
 )
 
 const (
@@ -109,7 +111,7 @@ type ClusterTask struct {
 	StageDAG       string  `json:"stage_dag"`
 	Priority       string  `json:"priority"`
 	Status         string  `json:"status"`
-	DurationMs     int64   `json:"duration_ms,omitempty"`
+	DurationMs     int64   `json:"duration_ms"`
 	Timestamp      string  `json:"timestamp"`
 	Stdout         string  `json:"stdout,omitempty"`
 	Stderr         string  `json:"stderr,omitempty"`
@@ -394,6 +396,10 @@ func NewServerState(n *node.Node, nCfg node.NodeConfig, gpuEnabled bool, gCfg gp
 	return s
 }
 
+func (s *ServerState) nextTaskJobID() string {
+	return fmt.Sprintf("#JOB-%d", 8100+s.taskSeq.Add(1))
+}
+
 // addTask prepends a new task to the global cluster task queue.
 func (s *ServerState) addTask(task ClusterTask) {
 	s.tasksMu.Lock()
@@ -522,7 +528,7 @@ func (s *ServerState) SetupRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/coordinator/status", s.authMiddleware(s.handleCoordinatorStatus, http.MethodGet))
 	mux.HandleFunc("/api/coordinator/settings", s.authMiddleware(s.handleCoordinatorSettings, http.MethodGet, http.MethodPost))
 	mux.HandleFunc("/api/worker/settings", s.authMiddleware(s.handleWorkerSettings, http.MethodGet, http.MethodPost))
-	mux.HandleFunc("/api/tasks", s.authMiddleware(s.handleTasks, http.MethodGet, http.MethodPost))
+	mux.HandleFunc("/api/tasks", s.authMiddleware(s.handleTasks, http.MethodGet))
 	mux.HandleFunc("/api/fleet", s.authMiddleware(s.handleFleet, http.MethodGet))
 	mux.HandleFunc("/api/peers", s.authMiddleware(s.handlePeers, http.MethodGet))
 	mux.HandleFunc("/api/peer/connect", s.authMiddleware(s.handlePeerConnect, http.MethodPost))
@@ -1015,24 +1021,6 @@ func (s *ServerState) handleWorkerSettings(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *ServerState) handleTasks(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodPost {
-		r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
-		var body ClusterTask
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			http.Error(w, "invalid task payload: "+err.Error(), http.StatusBadRequest)
-			return
-		}
-		if body.JobID == "" {
-			body.JobID = fmt.Sprintf("#JOB-%d", 8100+s.taskSeq.Add(1))
-		}
-		if body.Timestamp == "" {
-			body.Timestamp = time.Now().Format("15:04:05")
-		}
-		s.addTask(body)
-		writeJSON(w, http.StatusOK, body)
-		return
-	}
-
 	s.tasksMu.RLock()
 	tasksCopy := make([]ClusterTask, len(s.tasks))
 	copy(tasksCopy, s.tasks)
@@ -1208,7 +1196,11 @@ func (s *ServerState) handlePeerStream(w http.ResponseWriter, r *http.Request) {
 
 	err := s.node.SendStream(body.PeerID, []byte(body.Message))
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		status := http.StatusInternalServerError
+		if errors.Is(err, transport.ErrMessageTooLarge) {
+			status = http.StatusRequestEntityTooLarge
+		}
+		writeJSON(w, status, map[string]any{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "sent", "peer_id": body.PeerID})
@@ -1619,7 +1611,7 @@ func (s *ServerState) handleShellExec(w http.ResponseWriter, r *http.Request) {
 		_, err := s.node.ConnectPeer(connectCtx, body.PeerID)
 		cancelConnect()
 		if err != nil {
-			writeJSON(w, http.StatusOK, remoteshell.ShellResponse{
+			writeJSON(w, http.StatusBadGateway, remoteshell.ShellResponse{
 				ExitCode: -1,
 				Error:    fmt.Sprintf("Failed to auto-connect P2P WebRTC link with %s: %v", body.PeerID, err),
 			})

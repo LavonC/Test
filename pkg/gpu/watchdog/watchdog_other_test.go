@@ -124,3 +124,74 @@ func TestApplyLinuxTick_ResumeGracePeriod(t *testing.T) {
 	_ = pauses
 	_ = resumes
 }
+
+func TestApplyLinuxTick_X11ActivityPauseResumeAndIgnore(t *testing.T) {
+	t.Run("pause on X11 activity hold grace and resume after sustained idle", func(t *testing.T) {
+		pauses := 0
+		resumes := 0
+		w := NewWatchdog(Config{
+			UserActiveThreshold: 1 * time.Second,
+			ResumeGracePeriod:   10 * time.Second,
+		}, func(string) { pauses++ }, func() { resumes++ })
+
+		var acRestoredAt time.Time
+		t0 := time.Now()
+
+		// Running on AC, X11 reports user active (200ms idle < 1s threshold)
+		invokePause, reason, invokeResume, _, _ := w.applyLinuxTick(t0, false, 100, true, 200*time.Millisecond, &acRestoredAt)
+		if !invokePause || invokeResume || w.state != StatePausedUserActive {
+			t.Fatalf("expected StatePausedUserActive pause, got pause=%v resume=%v state=%q", invokePause, invokeResume, w.state)
+		}
+		if reason != "User input detected (X11 activity)" {
+			t.Fatalf("unexpected pause reason: %q", reason)
+		}
+
+		// User becomes idle at t0+1s -> start sustained idle grace timer, remain paused
+		invokePause, _, invokeResume, _, _ = w.applyLinuxTick(t0.Add(1*time.Second), false, 100, true, 2*time.Second, &acRestoredAt)
+		if invokePause || invokeResume || w.state != StatePausedUserActive {
+			t.Fatalf("expected to remain paused at start of idle grace, got state=%q", w.state)
+		}
+
+		// At t0+9s (8s idle < 10s grace) -> still paused
+		_, _, invokeResume, _, _ = w.applyLinuxTick(t0.Add(9*time.Second), false, 100, true, 10*time.Second, &acRestoredAt)
+		if invokeResume || w.state != StatePausedUserActive {
+			t.Fatalf("expected to remain paused during idle grace period, got state=%q", w.state)
+		}
+
+		// Transition to battery while already paused updates LastPauseReason without double-firing onPause
+		invokePause, _, invokeResume, _, _ = w.applyLinuxTick(t0.Add(10*time.Second), true, 80, true, 11*time.Second, &acRestoredAt)
+		if invokePause || invokeResume || w.state != StatePausedBattery {
+			t.Fatalf("expected silent transition to StatePausedBattery, got pause=%v resume=%v state=%q", invokePause, invokeResume, w.state)
+		}
+		if w.status.LastPauseReason != "Host switched to battery power" {
+			t.Fatalf("expected LastPauseReason updated to battery reason, got %q", w.status.LastPauseReason)
+		}
+
+		// AC restored at t0+12s; must wait ResumeGracePeriod (10s) after AC restore too
+		_, _, invokeResume, _, _ = w.applyLinuxTick(t0.Add(12*time.Second), false, 81, true, 13*time.Second, &acRestoredAt)
+		if invokeResume || w.state != StatePausedBattery {
+			t.Fatalf("expected to wait for AC grace period after restore, got state=%q", w.state)
+		}
+		_, _, invokeResume, _, _ = w.applyLinuxTick(t0.Add(22*time.Second), false, 82, true, 23*time.Second, &acRestoredAt)
+		if !invokeResume || w.state != StateRunning {
+			t.Fatalf("expected resume once both AC and idle grace periods elapsed, got resume=%v state=%q", invokeResume, w.state)
+		}
+	})
+
+	t.Run("IgnoreUserActivity prevents X11 pause", func(t *testing.T) {
+		w := NewWatchdog(Config{
+			UserActiveThreshold: 1 * time.Second,
+			ResumeGracePeriod:   10 * time.Second,
+			IgnoreUserActivity:  true,
+		}, func(string) {}, func() {})
+
+		var acRestoredAt time.Time
+		invokePause, _, invokeResume, _, _ := w.applyLinuxTick(time.Now(), false, 100, true, 50*time.Millisecond, &acRestoredAt)
+		if invokePause || invokeResume || w.state != StateRunning {
+			t.Fatalf("expected IgnoreUserActivity=true to stay running, got pause=%v resume=%v state=%q", invokePause, invokeResume, w.state)
+		}
+		if !w.status.UserActive {
+			t.Fatal("expected status.UserActive to still report telemetry accurately")
+		}
+	})
+}

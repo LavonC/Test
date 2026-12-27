@@ -109,9 +109,11 @@ func (s *StubNode) ConnectStub(peer *StubNode) {
 }
 
 func (s *StubNode) PutBlob(id string, r io.Reader) (int64, error) {
-	if err := blobstore.ValidateID(id); err != nil {
+	normID, err := blobstore.NormalizeID(id)
+	if err != nil {
 		return 0, err
 	}
+	id = normID
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -131,11 +133,11 @@ func (s *StubNode) PutBlob(id string, r io.Reader) (int64, error) {
 		return 0, blobstore.ErrQuotaExceeded
 	}
 
-	// Verify SHA256 if ID is a 64-char hex hash (case-insensitive)
+	// Verify SHA256 if ID is a 64-char hex hash
 	if len(id) == 64 && blobstore.IsHex(id) {
 		h := sha256.Sum256(data)
 		calc := hex.EncodeToString(h[:])
-		if calc != strings.ToLower(id) {
+		if calc != id {
 			return 0, blobstore.ErrChecksumMismatch
 		}
 	}
@@ -146,13 +148,14 @@ func (s *StubNode) PutBlob(id string, r io.Reader) (int64, error) {
 }
 
 func (s *StubNode) GetBlob(id string) (io.ReadCloser, error) {
-	if err := blobstore.ValidateID(id); err != nil {
+	normID, err := blobstore.NormalizeID(id)
+	if err != nil {
 		return nil, err
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	data, ok := s.Storage[id]
+	data, ok := s.Storage[normID]
 	if !ok {
 		return nil, blobstore.ErrBlobNotFound
 	}
@@ -160,46 +163,49 @@ func (s *StubNode) GetBlob(id string) (io.ReadCloser, error) {
 }
 
 func (s *StubNode) HasBlob(id string) bool {
-	if err := blobstore.ValidateID(id); err != nil {
+	normID, err := blobstore.NormalizeID(id)
+	if err != nil {
 		return false
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	_, ok := s.Storage[id]
+	_, ok := s.Storage[normID]
 	return ok
 }
 
 func (s *StubNode) DeleteBlob(id string) error {
-	if err := blobstore.ValidateID(id); err != nil {
+	normID, err := blobstore.NormalizeID(id)
+	if err != nil {
 		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	data, ok := s.Storage[id]
+	data, ok := s.Storage[normID]
 	if !ok {
 		return blobstore.ErrBlobNotFound
 	}
 
 	s.UsedBytes -= int64(len(data))
-	delete(s.Storage, id)
+	delete(s.Storage, normID)
 	return nil
 }
 
 func (s *StubNode) StatBlob(id string) (blobstore.BlobInfo, error) {
-	if err := blobstore.ValidateID(id); err != nil {
+	normID, err := blobstore.NormalizeID(id)
+	if err != nil {
 		return blobstore.BlobInfo{}, err
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	data, ok := s.Storage[id]
+	data, ok := s.Storage[normID]
 	if !ok {
 		return blobstore.BlobInfo{}, blobstore.ErrBlobNotFound
 	}
 	h := sha256.Sum256(data)
 	return blobstore.BlobInfo{
-		ID:      id,
+		ID:      normID,
 		Size:    int64(len(data)),
 		ModTime: time.Now(),
 		SHA256:  hex.EncodeToString(h[:]),
@@ -224,20 +230,21 @@ func (s *StubNode) ListBlobs() ([]blobstore.BlobInfo, error) {
 }
 
 func (s *StubNode) VerifyBlob(id string) (bool, error) {
-	if err := blobstore.ValidateID(id); err != nil {
+	normID, err := blobstore.NormalizeID(id)
+	if err != nil {
 		return false, err
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	data, ok := s.Storage[id]
+	data, ok := s.Storage[normID]
 	if !ok {
 		return false, blobstore.ErrBlobNotFound
 	}
-	if len(id) == 64 && blobstore.IsHex(id) {
+	if len(normID) == 64 && blobstore.IsHex(normID) {
 		h := sha256.Sum256(data)
 		calc := hex.EncodeToString(h[:])
-		return calc == strings.ToLower(id), nil
+		return calc == normID, nil
 	}
 	return true, nil
 }

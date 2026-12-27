@@ -258,6 +258,14 @@ func (m *Manager) ExecuteTask(ctx context.Context, req GPUTaskRequest) GPUTaskRe
 	m.mu.RUnlock()
 
 	taskType := strings.ToLower(strings.TrimSpace(req.Manifest.TaskType))
+	switch taskType {
+	case "", "inference", "training", "train", "cuda":
+	default:
+		resp.Status = "rejected"
+		resp.Error = fmt.Sprintf("unsupported task_type %q: expected \"inference\", \"training\", or \"train\"", req.Manifest.TaskType)
+		resp.ExecutionMs = time.Since(start).Milliseconds()
+		return resp
+	}
 
 	// 1. Pre-flight check: native CUDA/HIP source code analysis and rejection.
 	if req.SourceCode != "" {
@@ -361,6 +369,7 @@ func (m *Manager) ExecuteTask(ctx context.Context, req GPUTaskRequest) GPUTaskRe
 		resp.PreemptedReason = trainRes.PreemptReason
 		resp.ExitCode = 0
 		if err != nil && trainRes.CheckpointPath == "" {
+			resp.ExitCode = -1
 			resp.Error = err.Error()
 		}
 		return resp

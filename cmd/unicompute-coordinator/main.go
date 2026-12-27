@@ -22,14 +22,51 @@ func getEnv(key, fallback string) string {
 	return fallback
 }
 
-func getEnvInt(key string, fallback int) int {
+func parseEnvInt(key string, fallback int) (int, error) {
 	val := strings.TrimSpace(os.Getenv(key))
 	if val == "" {
-		return fallback
+		return fallback, nil
 	}
 	n, err := strconv.Atoi(val)
 	if err != nil {
-		log.Fatalf("[FATAL] Invalid integer for %s=%q: %v\n", key, val, err)
+		return 0, fmt.Errorf("invalid integer for %s=%q: %w", key, val, err)
+	}
+	return n, nil
+}
+
+func parseEnvBool(key string, fallback bool) (bool, error) {
+	val := strings.TrimSpace(os.Getenv(key))
+	if val == "" {
+		return fallback, nil
+	}
+	b, err := strconv.ParseBool(strings.ToLower(val))
+	if err != nil {
+		return false, fmt.Errorf("invalid %s value %q: %w", key, val, err)
+	}
+	return b, nil
+}
+
+func validateConfig(turnMinPort, turnMaxPort int, authToken string, insecureNoAuth bool) error {
+	if turnMinPort < 0 || turnMinPort > 65535 || turnMaxPort < 0 || turnMaxPort > 65535 {
+		return fmt.Errorf("invalid TURN port range %d-%d: ports must be in 0..65535", turnMinPort, turnMaxPort)
+	}
+	if turnMinPort > turnMaxPort {
+		return fmt.Errorf("invalid TURN port range %d-%d: min port must be <= max port", turnMinPort, turnMaxPort)
+	}
+	if authToken == "" && !insecureNoAuth {
+		return fmt.Errorf("cluster auth token is required: set -auth-token or UNICOMPUTE_AUTH_TOKEN, or pass -insecure-no-auth explicitly for local development")
+	}
+	return nil
+}
+
+func formatTURNURL(publicIP, port string) string {
+	return "turn:" + net.JoinHostPort(publicIP, port)
+}
+
+func getEnvInt(key string, fallback int) int {
+	n, err := parseEnvInt(key, fallback)
+	if err != nil {
+		log.Fatalf("[FATAL] %v\n", err)
 	}
 	return n
 }
@@ -48,16 +85,16 @@ func main() {
 	defaultTURNMinPort := getEnvInt("UNICOMPUTE_TURN_MIN_PORT", 49152)
 	defaultTURNMaxPort := getEnvInt("UNICOMPUTE_TURN_MAX_PORT", 49252)
 	defaultEnableTURN := true
-	if v := strings.TrimSpace(os.Getenv("UNICOMPUTE_TURN")); v != "" {
-		b, err := strconv.ParseBool(strings.ToLower(v))
+	if strings.TrimSpace(os.Getenv("UNICOMPUTE_TURN")) != "" {
+		b, err := parseEnvBool("UNICOMPUTE_TURN", true)
 		if err != nil {
-			log.Fatalf("[FATAL] Invalid UNICOMPUTE_TURN value %q: %v\n", v, err)
+			log.Fatalf("[FATAL] %v\n", err)
 		}
 		defaultEnableTURN = b
-	} else if v := strings.TrimSpace(os.Getenv("ENABLE_TURN")); v != "" {
-		b, err := strconv.ParseBool(strings.ToLower(v))
+	} else if strings.TrimSpace(os.Getenv("ENABLE_TURN")) != "" {
+		b, err := parseEnvBool("ENABLE_TURN", true)
 		if err != nil {
-			log.Fatalf("[FATAL] Invalid ENABLE_TURN value %q: %v\n", v, err)
+			log.Fatalf("[FATAL] %v\n", err)
 		}
 		defaultEnableTURN = b
 	}
@@ -76,12 +113,8 @@ func main() {
 
 	flag.Parse()
 
-	if *turnMinPort < 0 || *turnMinPort > 65535 || *turnMaxPort < 0 || *turnMaxPort > 65535 {
-		log.Fatalf("[FATAL] Invalid TURN port range %d-%d: ports must be in 0..65535\n", *turnMinPort, *turnMaxPort)
-	}
-
-	if *authToken == "" && !*insecureNoAuth {
-		log.Fatalf("[FATAL] Cluster auth token is required. Set -auth-token or UNICOMPUTE_AUTH_TOKEN, or pass -insecure-no-auth explicitly for local development.\n")
+	if err := validateConfig(*turnMinPort, *turnMaxPort, *authToken, *insecureNoAuth); err != nil {
+		log.Fatalf("[FATAL] %v\n", err)
 	}
 
 	fmt.Println("===================================================================")
@@ -133,7 +166,7 @@ func main() {
 					} else if idx := strings.LastIndex(turnSrv.Addr(), ":"); idx != -1 {
 						actualPortStr = turnSrv.Addr()[idx+1:]
 					}
-					turnURL = "turn:" + net.JoinHostPort(*publicIP, actualPortStr)
+					turnURL = formatTURNURL(*publicIP, actualPortStr)
 				}
 			}
 		}

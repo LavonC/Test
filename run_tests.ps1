@@ -1,6 +1,6 @@
 Write-Host "Running UniCompute Test Suite..." -ForegroundColor Cyan
 
-$pkgs = @(go list ./pkg/... ./cmd/...)
+$pkgs = @(go list ./pkg/... ./cmd/... ./internal/...)
 if ($LASTEXITCODE -ne 0 -or -not $pkgs) {
     Write-Host "[FAILURE] Failed to enumerate Go packages via go list." -ForegroundColor Red
     exit 1
@@ -20,7 +20,7 @@ foreach ($pkg in $pkgs) {
     Write-Host "`n--> Testing $p" -ForegroundColor Yellow
 
     # Try direct go test first
-    $testOutput = go test -v "$p" 2>&1
+    $testOutput = go test -race -v "$p" 2>&1
     if ($LASTEXITCODE -eq 0) {
         $testOutput | Out-String | Write-Host
         continue
@@ -30,7 +30,7 @@ foreach ($pkg in $pkgs) {
     Write-Host "Direct go test exited ($LASTEXITCODE), falling back to local bin build..." -ForegroundColor Yellow
     $safeName = ($p -replace '^[./]+', '') -replace '/', '_'
     $exeName = "bin/unicompute_${safeName}_test.exe"
-    go test -c -o $exeName "$p"
+    go test -race -c -o $exeName "$p"
     if ($LASTEXITCODE -eq 0) {
         if (Test-Path $exeName) {
             if ($cert) {

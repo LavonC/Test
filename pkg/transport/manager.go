@@ -63,7 +63,7 @@ func newWebRTCAPI(includeLoopback bool) *webrtc.API {
 	// Fix 1: SCTP receive buffer at 16 MiB (PDF Section 6.3)
 	settingEngine.SetSCTPMaxReceiveBufferSize(16 * 1024 * 1024)
 
-	// Section 6.3 note: In Pion v3, SCTP transport defaults to 64 KB message size;
+	// Section 6.3 note: In Pion v4, SCTP transport defaults to 64 KB message size;
 	// chunk streaming frames are segmented at 60 KiB in SendChunk to prevent truncation.
 
 	// Fix 3: 15-second keepalive intervals to prevent home router NAT mapping timeouts (PDF Section 5 & 6.1)
@@ -75,7 +75,7 @@ func newWebRTCAPI(includeLoopback bool) *webrtc.API {
 		baseFilter := nat.InterfaceFilter()
 		settingEngine.SetInterfaceFilter(func(name string) bool {
 			lower := strings.ToLower(name)
-			if strings.Contains(lower, "loopback") && !strings.Contains(lower, "npcap") {
+			if lower == "lo" || lower == "lo0" || (strings.Contains(lower, "loopback") && !strings.Contains(lower, "npcap")) {
 				return true
 			}
 			return baseFilter(name)
@@ -830,7 +830,10 @@ func (m *Manager) HandleSignalingEnvelope(env protocol.Envelope) error {
 }
 
 func (m *Manager) handleOffer(remotePeerID string, sdp protocol.SDPPayload) error {
-	if err := m.verifyAndPinDTLS(remotePeerID, sdp.SessionID, sdp.Type, sdp); err != nil {
+	if sdp.Type != "" && !strings.EqualFold(sdp.Type, "offer") {
+		return fmt.Errorf("unexpected SDP type %q for offer", sdp.Type)
+	}
+	if err := m.verifyAndPinDTLS(remotePeerID, sdp.SessionID, "offer", sdp); err != nil {
 		return err
 	}
 
@@ -1065,7 +1068,10 @@ func (m *Manager) handleAnswer(remotePeerID string, sdp protocol.SDPPayload) err
 	if expectedPeer == "" {
 		expectedPeer = remotePeerID
 	}
-	if err := m.verifyAndPinDTLS(expectedPeer, sdp.SessionID, sdp.Type, sdp); err != nil {
+	if sdp.Type != "" && !strings.EqualFold(sdp.Type, "answer") {
+		return fmt.Errorf("unexpected SDP type %q for answer", sdp.Type)
+	}
+	if err := m.verifyAndPinDTLS(expectedPeer, sdp.SessionID, "answer", sdp); err != nil {
 		return err
 	}
 

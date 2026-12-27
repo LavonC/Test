@@ -50,13 +50,34 @@ type ShellResponse struct {
 	Error      string `json:"error,omitempty"`
 }
 
+// ValidateRequest checks that a ShellRequest has a valid ExecID and non-empty Command.
+func ValidateRequest(req ShellRequest) error {
+	if strings.TrimSpace(req.ExecID) == "" {
+		return fmt.Errorf("shell request exec_id is required")
+	}
+	if len(req.ExecID) > MaxExecIDLen {
+		return fmt.Errorf("shell request exec_id exceeds %d bytes", MaxExecIDLen)
+	}
+	if strings.TrimSpace(req.Command) == "" {
+		return fmt.Errorf("shell request command is required")
+	}
+	return nil
+}
+
 // EncodeRequest serializes a ShellRequest into wire format.
 func EncodeRequest(req ShellRequest) ([]byte, error) {
+	if err := ValidateRequest(req); err != nil {
+		return nil, err
+	}
 	data, err := json.Marshal(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal shell request: %w", err)
 	}
-	return []byte(PrefixShellReq + string(data)), nil
+	wire := []byte(PrefixShellReq + string(data))
+	if len(wire) > MaxShellRequestBytes {
+		return nil, fmt.Errorf("shell request frame exceeds %d bytes", MaxShellRequestBytes)
+	}
+	return wire, nil
 }
 
 // DecodeRequest deserializes a ShellRequest from wire format.
@@ -73,14 +94,8 @@ func DecodeRequest(data []byte) (ShellRequest, error) {
 	if err := json.Unmarshal([]byte(payload), &req); err != nil {
 		return ShellRequest{}, fmt.Errorf("failed to unmarshal shell request: %w", err)
 	}
-	if strings.TrimSpace(req.ExecID) == "" {
-		return ShellRequest{}, fmt.Errorf("shell request exec_id is required")
-	}
-	if len(req.ExecID) > MaxExecIDLen {
-		return ShellRequest{}, fmt.Errorf("shell request exec_id exceeds %d bytes", MaxExecIDLen)
-	}
-	if strings.TrimSpace(req.Command) == "" {
-		return ShellRequest{}, fmt.Errorf("shell request command is required")
+	if err := ValidateRequest(req); err != nil {
+		return ShellRequest{}, err
 	}
 	return req, nil
 }

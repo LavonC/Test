@@ -55,7 +55,7 @@ func run() error {
 	shellAllowlist := flag.String("shell-allowlist", "", "Comma-separated peer IDs allowed to execute remote shell commands")
 	allowUnsolicitedChunks := flag.Bool("allow-unsolicited-chunks", false, "Allow peers to push unsolicited chunks to local storage (capped at 64 MiB/peer)")
 	allowBlobFetch := flag.Bool("allow-blob-fetch", true, "Allow connected peers to fetch blobs from this node")
-	blobAllowlist := flag.String("blob-allowlist", "", "Comma-separated peer IDs allowed to fetch blobs when -allow-blob-fetch is false")
+	blobAllowlist := flag.String("blob-allowlist", "", "Comma-separated peer IDs allowed to fetch blobs (restricts blob fetches exclusively to listed peers)")
 	headless := flag.Bool("headless", false, "Run in headless server mode without launching desktop window")
 	printSessionToken := flag.Bool("print-session-token", false, "Print the raw GUI session bearer token in headless mode for automation")
 	port := flag.Int("port", 23080, "Port for GUI web server")
@@ -130,6 +130,13 @@ func run() error {
 		}
 	}
 
+	effectiveAllowPublicBlobFetch := *allowBlobFetch
+	if len(blobAllow) > 0 {
+		effectiveAllowPublicBlobFetch = false
+	} else if effectiveAllowPublicBlobFetch {
+		log.Println("[INFO] Public blob fetch enabled without -blob-allowlist; any connected peer may fetch stored blobs")
+	}
+
 	quotaBytes := *quotaGB * 1024 * 1024 * 1024
 	nodeCfg := node.NodeConfig{
 		NodeID:                          *nodeID,
@@ -144,7 +151,7 @@ func run() error {
 		ShellAllowlist:                  shellList,
 		AllowUnsolicitedChunks:          *allowUnsolicitedChunks,
 		MaxUnsolicitedChunkBytesPerPeer: node.DefaultMaxUnsolicitedChunkBytesPerPeer,
-		AllowPublicBlobFetch:            *allowBlobFetch,
+		AllowPublicBlobFetch:            effectiveAllowPublicBlobFetch,
 		BlobFetchAllowlist:              blobAllow,
 	}
 
@@ -219,6 +226,12 @@ func run() error {
 
 	// Initialize GUI Server State & API Mux
 	state := NewServerState(n, nodeCfg, *enableGPU, gpuCfg)
+	n.SetOnGPUPreempt(func(jobID, reason string) {
+		state.Broadcast("gpu_preempted", "", fmt.Sprintf("GPU job %s preempted: %s", jobID, reason), map[string]string{
+			"job_id": jobID,
+			"reason": reason,
+		})
+	})
 	state.SetAllowRemoteGUI(*allowRemoteGUI)
 	state.SetLocalShellEnabled(*enableLocalShell)
 	state.SetCodeExecConfig(*enableCode, allowedCodePeers)

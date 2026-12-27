@@ -19,7 +19,7 @@ type nvidiaSMIMetrics struct {
 }
 
 // parseNvidiaSMIWindows parses multi-line output from:
-// nvidia-smi --query-gpu=memory.total,memory.free,temperature.gpu,power.draw --format=csv,noheader,nounits
+// nvidia-smi --query-gpu=memory.total,memory.free,temperature.gpu,power.draw,driver_version --format=csv,noheader,nounits
 // It splits on newlines first and picks the GPU with the largest total VRAM.
 func parseNvidiaSMIWindows(stdout string) (nvidiaSMIMetrics, bool) {
 	var best nvidiaSMIMetrics
@@ -40,18 +40,26 @@ func parseNvidiaSMIWindows(stdout string) (nvidiaSMIMetrics, bool) {
 		}
 		freeMB, _ := strconv.ParseUint(strings.TrimSpace(parts[1]), 10, 64)
 		var tempC, powerW float64
+		var driverVersion string
 		if len(parts) >= 3 {
 			tempC, _ = strconv.ParseFloat(strings.TrimSpace(parts[2]), 64)
 		}
 		if len(parts) >= 4 {
 			powerW, _ = strconv.ParseFloat(strings.TrimSpace(parts[3]), 64)
 		}
+		if len(parts) >= 5 {
+			dv := strings.TrimSpace(parts[4])
+			if dv != "" && !strings.EqualFold(dv, "[N/A]") && !strings.EqualFold(dv, "N/A") {
+				driverVersion = dv
+			}
+		}
 		if !found || totalMB > best.totalMB {
 			best = nvidiaSMIMetrics{
-				totalMB: totalMB,
-				freeMB:  freeMB,
-				tempC:   tempC,
-				powerW:  powerW,
+				totalMB:       totalMB,
+				freeMB:        freeMB,
+				driverVersion: driverVersion,
+				tempC:         tempC,
+				powerW:        powerW,
 			}
 			found = true
 		}

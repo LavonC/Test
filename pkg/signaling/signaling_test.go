@@ -1276,3 +1276,108 @@ func TestClient_ReconnectStopsOnRegistrationRejected(t *testing.T) {
 		t.Fatalf("expected client to be permanently closed after ErrRegistrationRejected in reconnect()")
 	}
 }
+
+func TestUpgrader_CheckOriginSchemes(t *testing.T) {
+	cases := []struct {
+		name   string
+		host   string
+		origin string
+		want   bool
+	}{
+		{"empty origin allowed for non-browser CLI", "127.0.0.1:8080", "", true},
+		{"same-host http allowed", "127.0.0.1:8080", "http://127.0.0.1:8080", true},
+		{"same-host https allowed case-insensitive", "Example.COM:443", "HTTPS://example.com:443", true},
+		{"cross-host http rejected", "127.0.0.1:8080", "http://evil.example:8080", false},
+		{"ws scheme rejected", "127.0.0.1:8080", "ws://127.0.0.1:8080", false},
+		{"ftp scheme rejected", "127.0.0.1:8080", "ftp://127.0.0.1:8080", false},
+		{"javascript scheme rejected", "127.0.0.1:8080", "javascript://127.0.0.1:8080", false},
+		{"null origin rejected", "127.0.0.1:8080", "null", false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://"+tc.host+"/ws", nil)
+			req.Host = tc.host
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			if got := upgrader.CheckOrigin(req); got != tc.want {
+				t.Fatalf("CheckOrigin(host=%q, origin=%q) = %v, want %v", tc.host, tc.origin, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestClient_CloseAbortsBlockedConnectAndURLRaceSafe(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	challengeBlocked := make(chan struct{})
+	releaseSrv := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+		// Never send MsgChallenge so Client.connect() blocks on ReadMessage (5s deadline).
+		close(challengeBlocked)
+		<-releaseSrv
+	}))
+	defer func() {
+		close(releaseSrv)
+		srv.Close()
+	}()
+
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("keygen failed: %v", err)
+	}
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+	ctx, cancel := context.WithCancel(context.Background())
+	c := &Client{
+		url:           wsURL,
+		nodeID:        "abort-node",
+		privKey:       priv,
+		pubKey:        priv.Public().(ed25519.PublicKey),
+		peerKeys:      make(map[string]string),
+		turnRefreshCh: make(chan time.Duration, 1),
+		connReadyCh:   make(chan struct{}, 1),
+		reconnectCtx:  ctx,
+		cancel:        cancel,
+		sendQueue:     make(chan []byte, 4),
+		inboundQueue:  make(chan protocol.Envelope, 4),
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- c.connect()
+	}()
+
+	select {
+	case <-challengeBlocked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for mock server WS upgrade")
+	}
+
+	start := time.Now()
+	var urlWG sync.WaitGroup
+	urlWG.Go(func() {
+		for range 50 {
+			_ = c.URL()
+		}
+	})
+	_ = c.Close()
+	urlWG.Wait()
+
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("expected connect() to fail when Close() aborted blocked challenge read")
+		}
+		if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+			t.Fatalf("expected Close() to abort connect() immediately (well under 5s deadline), took %v", elapsed)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("connect() did not abort promptly after Close()")
+	}
+}

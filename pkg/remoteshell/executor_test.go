@@ -359,51 +359,50 @@ func TestSystemExecutor_ChildProcessKilledOnTimeout(t *testing.T) {
 
 func TestDecodeRequest_Limits(t *testing.T) {
 	t.Run("reject oversized frame", func(t *testing.T) {
-		wire, err := EncodeRequest(ShellRequest{
+		req := ShellRequest{
 			ExecID:  "exec-oversize",
 			Command: strings.Repeat("a", MaxShellRequestBytes),
-		})
-		if err != nil {
-			t.Fatalf("EncodeRequest failed: %v", err)
 		}
-		if len(wire) <= MaxShellRequestBytes {
-			t.Fatalf("expected encoded frame > %d bytes, got %d", MaxShellRequestBytes, len(wire))
+		if _, err := EncodeRequest(req); err == nil {
+			t.Fatal("expected EncodeRequest to reject oversized request")
 		}
-		if _, err := DecodeRequest(wire); err == nil {
-			t.Fatal("expected oversized request frame to be rejected")
+		rawWire := []byte(PrefixShellReq + `{"exec_id":"exec-oversize","command":"` + strings.Repeat("a", MaxShellRequestBytes) + `"}`)
+		if len(rawWire) <= MaxShellRequestBytes {
+			t.Fatalf("expected raw frame > %d bytes, got %d", MaxShellRequestBytes, len(rawWire))
+		}
+		if _, err := DecodeRequest(rawWire); err == nil {
+			t.Fatal("expected DecodeRequest to reject oversized raw request frame")
 		}
 	})
 
 	t.Run("reject empty exec_id", func(t *testing.T) {
-		wire, err := EncodeRequest(ShellRequest{ExecID: "   ", Command: "whoami"})
-		if err != nil {
-			t.Fatalf("EncodeRequest failed: %v", err)
+		if _, err := EncodeRequest(ShellRequest{ExecID: "   ", Command: "whoami"}); err == nil {
+			t.Fatal("expected EncodeRequest to reject empty exec_id")
 		}
-		if _, err := DecodeRequest(wire); err == nil {
-			t.Fatal("expected empty exec_id to be rejected")
+		rawWire := []byte(PrefixShellReq + `{"exec_id":"   ","command":"whoami"}`)
+		if _, err := DecodeRequest(rawWire); err == nil {
+			t.Fatal("expected DecodeRequest to reject empty exec_id")
 		}
 	})
 
 	t.Run("reject oversized exec_id", func(t *testing.T) {
-		wire, err := EncodeRequest(ShellRequest{
-			ExecID:  strings.Repeat("x", MaxExecIDLen+1),
-			Command: "whoami",
-		})
-		if err != nil {
-			t.Fatalf("EncodeRequest failed: %v", err)
+		bigID := strings.Repeat("x", MaxExecIDLen+1)
+		if _, err := EncodeRequest(ShellRequest{ExecID: bigID, Command: "whoami"}); err == nil {
+			t.Fatal("expected EncodeRequest to reject oversized exec_id")
 		}
-		if _, err := DecodeRequest(wire); err == nil {
-			t.Fatal("expected oversized exec_id to be rejected")
+		rawWire := []byte(PrefixShellReq + `{"exec_id":"` + bigID + `","command":"whoami"}`)
+		if _, err := DecodeRequest(rawWire); err == nil {
+			t.Fatal("expected DecodeRequest to reject oversized exec_id")
 		}
 	})
 
 	t.Run("reject empty command", func(t *testing.T) {
-		wire, err := EncodeRequest(ShellRequest{ExecID: "exec-empty-cmd", Command: "  "})
-		if err != nil {
-			t.Fatalf("EncodeRequest failed: %v", err)
+		if _, err := EncodeRequest(ShellRequest{ExecID: "exec-empty-cmd", Command: "  "}); err == nil {
+			t.Fatal("expected EncodeRequest to reject empty command")
 		}
-		if _, err := DecodeRequest(wire); err == nil {
-			t.Fatal("expected empty command to be rejected")
+		rawWire := []byte(PrefixShellReq + `{"exec_id":"exec-empty-cmd","command":"  "}`)
+		if _, err := DecodeRequest(rawWire); err == nil {
+			t.Fatal("expected DecodeRequest to reject empty command")
 		}
 	})
 

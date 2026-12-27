@@ -233,7 +233,9 @@ func AnalyzeCUDASource(source string) CompatibilityReport {
 			}
 
 			// 1. Check for Warp-level intrinsics and 32-thread assumptions
+			hasWarpIntrinsic := false
 			if match := reWarpSync.FindString(codeNoLiterals); match != "" {
+				hasWarpIntrinsic = true
 				report.HasWarpAssumptions = true
 				report.TargetAMDSupported = false
 				report.Issues = append(report.Issues, CompatibilityIssue{
@@ -244,6 +246,7 @@ func AnalyzeCUDASource(source string) CompatibilityReport {
 					Remediation: "Use vendor-neutral ONNX Runtime graph export or rewrite with cooperative_groups / warpSize-aware intrinsics.",
 				})
 			} else if match := reLegacyWarp.FindString(codeNoLiterals); match != "" {
+				hasWarpIntrinsic = true
 				report.HasWarpAssumptions = true
 				report.TargetAMDSupported = false
 				report.Issues = append(report.Issues, CompatibilityIssue{
@@ -255,15 +258,13 @@ func AnalyzeCUDASource(source string) CompatibilityReport {
 				})
 			}
 
-			if match := reWarpMask.FindString(codeNoLiterals); match != "" {
-				report.HasWarpAssumptions = true
-				report.TargetAMDSupported = false
+			if match := reWarpMask.FindString(codeNoLiterals); match != "" && !hasWarpIntrinsic {
 				report.Issues = append(report.Issues, CompatibilityIssue{
 					LineNumber:  lineNum,
 					Construct:   match,
-					Severity:    SeverityError,
-					Reason:      "32-bit full warp mask (0xffffffff) assumes 32-thread warps and breaks AMD CDNA/GCN 64-thread wavefronts (while RDNA supports Wave32/Wave64, hardcoding 32-thread masks breaks CDNA/Wave64 execution).",
-					Remediation: "Replace hardcoded 32-bit warp masks with warpSize-aware logic or export to portable ONNX.",
+					Severity:    SeverityWarning,
+					Reason:      "Standalone 0xffffffff literal may be a 32-bit warp mask (which breaks AMD CDNA/GCN 64-thread wavefronts; RDNA supports Wave32/Wave64) or an ordinary bitmask/hash constant/sentinel.",
+					Remediation: "Confirm this constant is not used as a warp mask; replace hardcoded 32-bit warp masks with warpSize-aware logic or export to portable ONNX.",
 				})
 			}
 

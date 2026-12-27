@@ -784,3 +784,78 @@ func TestBlobStore_VerifyLockFree(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestBlobStore_NormalizeIDAndScrubConcurrentDelete(t *testing.T) {
+	upperHash := strings.Repeat("AB", 32)
+	got, err := NormalizeID(upperHash)
+	if err != nil || got != strings.ToLower(upperHash) {
+		t.Fatalf("expected uppercase SHA-256 normalized to lowercase, got %q err=%v", got, err)
+	}
+	if _, err := NormalizeID("MixedCaseID"); !errors.Is(err, ErrInvalidID) {
+		t.Fatalf("expected ErrInvalidID for mixed-case non-hash ID, got %v", err)
+	}
+
+	store, err := NewDiskBlobStore(Config{RootDir: t.TempDir(), QuotaBytes: 1024 * 1024})
+	if err != nil {
+		t.Fatalf("NewDiskBlobStore failed: %v", err)
+	}
+	defer store.Close()
+
+	// Seed a blob, verify concurrent Scrub + Delete does not falsely report deleted blobs as corrupt.
+	for i := range 20 {
+		id := "scrub-race-" + string(rune('a'+i))
+		if _, err := store.Put(id, bytes.NewReader([]byte("data"))); err != nil {
+			t.Fatalf("Put failed: %v", err)
+		}
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for i := range 20 {
+			_ = store.Delete("scrub-race-" + string(rune('a'+i)))
+		}
+	})
+	corrupt, err := store.Scrub()
+	wg.Wait()
+	if err != nil {
+		t.Fatalf("Scrub failed: %v", err)
+	}
+	if len(corrupt) != 0 {
+		t.Fatalf("expected concurrently deleted blobs not to be flagged corrupt, got %v", corrupt)
+	}
+}
+
+func TestBlobStore_PutRollbackOnChecksumPersistFailure(t *testing.T) {
+	rootDir := t.TempDir()
+	store, err := NewDiskBlobStore(Config{RootDir: rootDir, QuotaBytes: 1024 * 1024})
+	if err != nil {
+		t.Fatalf("NewDiskBlobStore failed: %v", err)
+	}
+	defer store.Close()
+
+	// Create a directory at checksums.json so os.Rename in saveChecksumsLocked fails deterministically.
+	if err := os.Mkdir(store.checksumsPath(), 0755); err != nil {
+		t.Fatalf("failed to create blocking checksums directory: %v", err)
+	}
+
+	const id = "rollback-blob-1"
+	payload := []byte("should roll back cleanly")
+	if _, err := store.Put(id, bytes.NewReader(payload)); err == nil || !strings.Contains(err.Error(), "failed to persist checksums") {
+		t.Fatalf("expected checksum persist failure from Put, got: %v", err)
+	}
+
+	if store.Has(id) {
+		t.Fatal("expected failed Put blob not to remain indexed")
+	}
+	if usage := store.Usage(); usage.UsedBytes != 0 || usage.BlobCount != 0 {
+		t.Fatalf("expected zero usage and blob count after rollback, got: %+v", usage)
+	}
+	if _, err := os.Stat(store.shardedBlobPath(id)); !os.IsNotExist(err) {
+		t.Fatalf("expected committed blob file to be removed on rollback, stat err=%v", err)
+	}
+	store.mu.RLock()
+	_, inChecksums := store.checksums[id]
+	store.mu.RUnlock()
+	if inChecksums {
+		t.Fatal("expected checksum entry to be removed on rollback")
+	}
+}

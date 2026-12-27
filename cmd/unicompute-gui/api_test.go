@@ -23,6 +23,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/unicompute/obj1/pkg/gpu"
 	"github.com/unicompute/obj1/pkg/node"
+	"github.com/unicompute/obj1/pkg/signaling"
 )
 
 func setupTestServer(t *testing.T, coordinatorURL string) (*ServerState, *http.ServeMux, func()) {
@@ -265,27 +266,28 @@ func TestTasks_Endpoint(t *testing.T) {
 		t.Errorf("expected empty tasks slice, got %d tasks", len(res.Tasks))
 	}
 
-	// 2. POST a new task
+	// 2. POST /api/tasks is disabled (GET-only) and must return 405 Method Not Allowed
 	newTask := `{"class_ad": "Tier == 2", "target_match": "PC-Node-09", "stage_dag": "DAG_STAGE_TEST", "priority": "P1 HIGH", "status": "QUEUED"}`
 	req = httptest.NewRequest(http.MethodPost, "/api/tasks", bytes.NewBufferString(newTask))
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("POST /api/tasks expected 200, got %d: %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /api/tasks expected 405, got %d: %s", rec.Code, rec.Body.String())
 	}
 
-	var created ClusterTask
-	_ = json.Unmarshal(rec.Body.Bytes(), &created)
-	if !strings.HasPrefix(created.JobID, "#JOB-") {
-		t.Errorf("expected auto-generated #JOB- prefix, got %v", created.JobID)
-	}
-	if created.ClassAd != "Tier == 2" {
-		t.Errorf("expected ClassAd 'Tier == 2', got %v", created.ClassAd)
-	}
-
-	// 3. GET tasks again, count must now be 1
+	// 3. Adding a task via server helper exposes it via GET /api/tasks including 0 duration_ms
+	s.addTask(ClusterTask{
+		JobID:       s.nextTaskJobID(),
+		ClassAd:     "Tier == 2",
+		TargetMatch: "PC-Node-09",
+		StageDAG:    "DAG_STAGE_TEST",
+		Priority:    "P1 HIGH",
+		Status:      "COMPLETED",
+		DurationMs:  0,
+		Timestamp:   "12:00:00",
+	})
 	req = httptest.NewRequest(http.MethodGet, "/api/tasks", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	rec = httptest.NewRecorder()
@@ -293,21 +295,20 @@ func TestTasks_Endpoint(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /api/tasks expected 200, got %d", rec.Code)
 	}
+	if !strings.Contains(rec.Body.String(), `"duration_ms":0`) {
+		t.Errorf("expected explicit duration_ms:0 in JSON, got %s", rec.Body.String())
+	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
 		t.Fatalf("failed to unmarshal tasks: %v", err)
 	}
 	if res.Count != 1 {
-		t.Errorf("expected task count 1 after creation, got %d", res.Count)
+		t.Errorf("expected task count 1 after server addTask, got %d", res.Count)
 	}
-
-	// 4. POST invalid JSON
-	req = httptest.NewRequest(http.MethodPost, "/api/tasks", bytes.NewBufferString(`{invalid json`))
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", "application/json")
-	rec = httptest.NewRecorder()
-	mux.ServeHTTP(rec, req)
-	if rec.Code != http.StatusBadRequest {
-		t.Errorf("expected 400 Bad Request on invalid task JSON, got %d", rec.Code)
+	if !strings.HasPrefix(res.Tasks[0].JobID, "#JOB-") {
+		t.Errorf("expected auto-generated #JOB- prefix, got %v", res.Tasks[0].JobID)
+	}
+	if res.Tasks[0].ClassAd != "Tier == 2" {
+		t.Errorf("expected ClassAd 'Tier == 2', got %v", res.Tasks[0].ClassAd)
 	}
 }
 
@@ -1795,7 +1796,7 @@ func TestAuthBootstrap_OneTimeCookieAndCSRF(t *testing.T) {
 		t.Fatalf("expected 403 CSRF origin check with cookie, got %d", csrfOriginRec.Code)
 	}
 
-	csrfCTReq := httptest.NewRequest(http.MethodPost, "/api/tasks", strings.NewReader(`{"class_ad":"x"}`))
+	csrfCTReq := httptest.NewRequest(http.MethodPost, "/api/coordinator/settings", strings.NewReader(`{}`))
 	csrfCTReq.AddCookie(sessionCookie)
 	csrfCTReq.Header.Set("Content-Type", "text/plain")
 	csrfCTRec := httptest.NewRecorder()
@@ -1818,9 +1819,8 @@ func TestAuthBootstrap_OneTimeCookieAndCSRF(t *testing.T) {
 }
 
 func TestTasks_MonotonicJobIDsNoCollision(t *testing.T) {
-	s, mux, cleanup := setupTestServer(t, "ws://127.0.0.1:8080/ws")
+	s, _, cleanup := setupTestServer(t, "ws://127.0.0.1:8080/ws")
 	defer cleanup()
-	token := s.SessionToken()
 
 	const total = 65
 	seen := make(map[string]bool)
@@ -1828,22 +1828,16 @@ func TestTasks_MonotonicJobIDsNoCollision(t *testing.T) {
 	var wg sync.WaitGroup
 	for range total {
 		wg.Go(func() {
-			req := httptest.NewRequest(http.MethodPost, "/api/tasks", strings.NewReader(`{"class_ad":"Tier == 2"}`))
-			req.Header.Set("Authorization", "Bearer "+token)
-			req.Header.Set("Content-Type", "application/json")
-			rec := httptest.NewRecorder()
-			mux.ServeHTTP(rec, req)
-			if rec.Code != http.StatusOK {
-				t.Errorf("POST /api/tasks failed: %d %s", rec.Code, rec.Body.String())
-				return
-			}
-			var created ClusterTask
-			_ = json.Unmarshal(rec.Body.Bytes(), &created)
+			jobID := s.nextTaskJobID()
+			s.addTask(ClusterTask{
+				JobID:   jobID,
+				ClassAd: "Tier == 2",
+			})
 			seenMu.Lock()
-			if seen[created.JobID] {
-				t.Errorf("duplicate JobID detected: %s", created.JobID)
+			if seen[jobID] {
+				t.Errorf("duplicate JobID detected: %s", jobID)
 			}
-			seen[created.JobID] = true
+			seen[jobID] = true
 			seenMu.Unlock()
 		})
 	}
@@ -2184,5 +2178,68 @@ func TestFavicon_ReturnsNoContent(t *testing.T) {
 	}
 	if ct := recSVG.Header().Get("Content-Type"); !strings.HasPrefix(ct, "image/svg+xml") {
 		t.Fatalf("GET /favicon.svg expected image/svg+xml Content-Type, got %q", ct)
+	}
+}
+
+func TestShellExec_RemoteConnectFailureReturns502(t *testing.T) {
+	s, mux, cleanup := setupTestServer(t, "ws://127.0.0.1:1/ws")
+	defer cleanup()
+
+	body := `{"peer_id":"peer-unreachable","command":"echo hi"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/shell/exec", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+s.SessionToken())
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 Bad Gateway on shell auto-connect failure, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestPeerStream_MessageTooLargeReturns413(t *testing.T) {
+	hub, err := signaling.NewHub("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("NewHub failed: %v", err)
+	}
+	defer hub.Close()
+
+	s, mux, cleanup := setupTestServer(t, hub.URL())
+	defer cleanup()
+
+	peerNode, err := node.NewNode(node.NodeConfig{
+		NodeID:       "gui-stream-peer",
+		PoolID:       "test-pool",
+		StorageDir:   t.TempDir(),
+		StorageQuota: 10 * 1024 * 1024,
+		SignalingURL: hub.URL(),
+	})
+	if err != nil {
+		t.Fatalf("NewNode peer failed: %v", err)
+	}
+	defer peerNode.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := s.node.Start(ctx); err != nil {
+		t.Fatalf("s.node.Start failed: %v", err)
+	}
+	if err := peerNode.Start(ctx); err != nil {
+		t.Fatalf("peerNode.Start failed: %v", err)
+	}
+	if _, err := s.node.ConnectPeer(ctx, "gui-stream-peer"); err != nil {
+		t.Fatalf("ConnectPeer failed: %v", err)
+	}
+
+	payload, _ := json.Marshal(map[string]string{
+		"peer_id": "gui-stream-peer",
+		"message": strings.Repeat("x", 61*1024),
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/peer/stream", bytes.NewReader(payload))
+	req.Header.Set("Authorization", "Bearer "+s.SessionToken())
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 Request Entity Too Large for oversized stream message, got %d: %s", rec.Code, rec.Body.String())
 	}
 }
