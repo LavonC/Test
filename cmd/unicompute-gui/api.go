@@ -1,13 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/binary"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,23 +17,40 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strconv"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
+	"github.com/unicompute/obj1/internal/pingtracker"
 	"github.com/unicompute/obj1/pkg/codeexec"
 	"github.com/unicompute/obj1/pkg/gpu"
 	"github.com/unicompute/obj1/pkg/nat"
 	"github.com/unicompute/obj1/pkg/node"
 	"github.com/unicompute/obj1/pkg/remoteshell"
+	"github.com/unicompute/obj1/pkg/transport"
+)
+
+const (
+	bootstrapCodeTTL         = 30 * time.Second
+	headlessBootstrapCodeTTL = 3 * time.Minute
+	sessionCookieName        = "uc_session"
+	maxTaskOutputCap         = 64 * 1024
+	wsReadLimitBytes         = 4096
+	wsPongWait               = 60 * time.Second
+	wsPingPeriod             = 25 * time.Second
+	wsWriteWait              = 2 * time.Second
+	wsSendBufferCap          = 128
 )
 
 type wsClient struct {
-	conn    *websocket.Conn
-	writeMu sync.Mutex
+	conn   *websocket.Conn
+	send   chan EventMessage
+	closed atomic.Bool
 }
 
 type coordProbeCache struct {
@@ -46,46 +65,67 @@ type coordProbeCache struct {
 
 // ServerState encapsulates the active node and GUI runtime state.
 type ServerState struct {
-	mu             sync.RWMutex
-	node           *node.Node
-	nodeConfig     node.NodeConfig
-	gpuEnabled     bool
-	gpuConfig      gpu.ManagerConfig
-	coordinatorURL string
-	sessionToken   string
-	activePort     int
-	upgrader       websocket.Upgrader
-	wsClients      map[*wsClient]bool
-	wsMu           sync.Mutex
-	eventLog       []EventMessage
-	pendingPings   map[string]chan time.Duration
-	pingMu         sync.Mutex
-	httpClient     *http.Client
-	localShellExec *remoteshell.SystemExecutor
-	coordCacheMu   sync.Mutex
-	coordCache     coordProbeCache
-	startTime      time.Time
-	relayThreshold float64
-	joinToken      string
-	allowRemoteGUI bool
-	tasksMu        sync.RWMutex
-	tasks          []ClusterTask
+	mu                  sync.RWMutex
+	node                *node.Node
+	nodeConfig          node.NodeConfig
+	gpuEnabled          bool
+	gpuConfig           gpu.ManagerConfig
+	coordinatorURL      string
+	sessionToken        string
+	activePort          int
+	upgrader            websocket.Upgrader
+	wsClients           map[*wsClient]bool
+	wsMu                sync.Mutex
+	nextEventSeq        uint64
+	eventLog            []EventMessage
+	bootstrapMu         sync.Mutex
+	bootstrapCodes      map[string]time.Time
+	pings               *pingtracker.Tracker
+	pingWaitMu          sync.Mutex
+	pingWaiters         map[string]chan time.Duration
+	httpClient          *http.Client
+	localShellExec      *remoteshell.SystemExecutor
+	localShellEnabled   bool
+	codeExecEnabled     bool
+	codeExecAllowlist   []string
+	dockerInitMu        sync.Mutex
+	coordCacheMu        sync.Mutex
+	coordCache          coordProbeCache
+	fleetCacheMu        sync.Mutex
+	fleetCacheAt        time.Time
+	fleetCacheNodes     []string
+	fleetCacheCoordURL  string
+	fleetCacheAuthToken string
+	startTime           time.Time
+	allowRemoteGUI      bool
+	tasksMu             sync.RWMutex
+	tasks               []ClusterTask
 }
 
 // ClusterTask represents a DAG / ClassAd scheduled cluster task.
 type ClusterTask struct {
-	JobID       string `json:"job_id"`
-	ClassAd     string `json:"class_ad"`
-	TargetMatch string `json:"target_match"`
-	StageDAG    string `json:"stage_dag"`
-	Priority    string `json:"priority"`
-	Status      string `json:"status"`
-	DurationMs  int64  `json:"duration_ms,omitempty"`
-	Timestamp   string `json:"timestamp"`
+	JobID          string  `json:"job_id"`
+	Title          string  `json:"title,omitempty"`
+	ClassAd        string  `json:"class_ad"`
+	TargetMatch    string  `json:"target_match"`
+	StageDAG       string  `json:"stage_dag"`
+	Priority       string  `json:"priority"`
+	Status         string  `json:"status"`
+	DurationMs     int64   `json:"duration_ms"`
+	Timestamp      string  `json:"timestamp"`
+	Stdout         string  `json:"stdout,omitempty"`
+	Stderr         string  `json:"stderr,omitempty"`
+	ExitCode       *int    `json:"exit_code,omitempty"`
+	Loss           float64 `json:"loss,omitempty"`
+	CheckpointBlob string  `json:"checkpoint_blob,omitempty"`
+	Diagnostic     string  `json:"diagnostic,omitempty"`
+	Error          string  `json:"error,omitempty"`
+	Simulated      bool    `json:"simulated,omitempty"`
 }
 
 // EventMessage represents a real-time event sent to the GUI.
 type EventMessage struct {
+	Seq       uint64    `json:"seq"`
 	Timestamp time.Time `json:"timestamp"`
 	Type      string    `json:"type"`
 	PeerID    string    `json:"peer_id,omitempty"`
@@ -140,6 +180,98 @@ func (s *ServerState) SetAllowRemoteGUI(allow bool) {
 	s.allowRemoteGUI = allow
 }
 
+func (s *ServerState) SetLocalShellEnabled(enabled bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.localShellEnabled = enabled
+}
+
+func (s *ServerState) SetCodeExecConfig(enabled bool, allowlist []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.codeExecEnabled = enabled
+	s.codeExecAllowlist = append([]string(nil), allowlist...)
+}
+
+// IssueBootstrapCode creates a single-use 30s bootstrap code exchanged via GET /auth/bootstrap.
+func (s *ServerState) IssueBootstrapCode() string {
+	return s.IssueBootstrapCodeWithTTL(bootstrapCodeTTL)
+}
+
+// IssueBootstrapCodeWithTTL creates a single-use bootstrap code valid for ttl exchanged via GET /auth/bootstrap.
+// Non-positive ttl values fall back to bootstrapCodeTTL.
+func (s *ServerState) IssueBootstrapCodeWithTTL(ttl time.Duration) string {
+	if ttl <= 0 {
+		ttl = bootstrapCodeTTL
+	}
+	var raw [16]byte
+	_, _ = rand.Read(raw[:])
+	code := hex.EncodeToString(raw[:])
+	now := time.Now()
+	s.bootstrapMu.Lock()
+	for k, exp := range s.bootstrapCodes {
+		if now.After(exp) {
+			delete(s.bootstrapCodes, k)
+		}
+	}
+	s.bootstrapCodes[code] = now.Add(ttl)
+	s.bootstrapMu.Unlock()
+	return code
+}
+
+func (s *ServerState) consumeBootstrapCode(code string) bool {
+	if code == "" {
+		return false
+	}
+	now := time.Now()
+	s.bootstrapMu.Lock()
+	defer s.bootstrapMu.Unlock()
+	exp, ok := s.bootstrapCodes[code]
+	if !ok {
+		return false
+	}
+	delete(s.bootstrapCodes, code)
+	return !now.After(exp)
+}
+
+func (s *ServerState) handleAuthBootstrap(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	if !s.isAllowedOrigin(r) {
+		http.Error(w, "forbidden origin", http.StatusForbidden)
+		return
+	}
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	code := r.URL.Query().Get("code")
+	if !s.consumeBootstrapCode(code) {
+		http.Error(w, "invalid or expired bootstrap code", http.StatusUnauthorized)
+		return
+	}
+	s.mu.RLock()
+	token := s.sessionToken
+	s.mu.RUnlock()
+
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    token,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+	})
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func capTaskOutput(s string) string {
+	if len(s) <= maxTaskOutputCap {
+		return s
+	}
+	return s[:maxTaskOutputCap] + "\n...[truncated]"
+}
+
 func (s *ServerState) isAllowedOrigin(r *http.Request) bool {
 	origin := r.Header.Get("Origin")
 	if origin == "" {
@@ -149,16 +281,29 @@ func (s *ServerState) isAllowedOrigin(r *http.Request) bool {
 	if err != nil {
 		return false
 	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" && scheme != "ws" && scheme != "wss" {
+		return false
+	}
+
 	s.mu.RLock()
 	allowRemote := s.allowRemoteGUI
 	expectedPort := s.activePort
 	s.mu.RUnlock()
 
-	host := u.Hostname()
+	host := strings.ToLower(u.Hostname())
 	port := u.Port()
+	if port == "" {
+		switch scheme {
+		case "http", "ws":
+			port = "80"
+		case "https", "wss":
+			port = "443"
+		}
+	}
 
 	isLoopback := host == "127.0.0.1" || host == "localhost" || host == "::1"
-	portMatches := (expectedPort == 0 || port == "" || port == fmt.Sprintf("%d", expectedPort))
+	portMatches := (expectedPort == 0 || port == fmt.Sprintf("%d", expectedPort))
 
 	if !allowRemote {
 		return isLoopback && portMatches
@@ -177,10 +322,6 @@ func NewServerState(n *node.Node, nCfg node.NodeConfig, gpuEnabled bool, gCfg gp
 	tokenBytes := make([]byte, 32)
 	_, _ = rand.Read(tokenBytes)
 
-	joinBytes := make([]byte, 4)
-	_, _ = rand.Read(joinBytes)
-	initJoinToken := fmt.Sprintf("UC-%04X-%04X", binary.BigEndian.Uint16(joinBytes[0:2]), binary.BigEndian.Uint16(joinBytes[2:4]))
-
 	s := &ServerState{
 		node:           n,
 		nodeConfig:     nCfg,
@@ -189,11 +330,11 @@ func NewServerState(n *node.Node, nCfg node.NodeConfig, gpuEnabled bool, gCfg gp
 		coordinatorURL: nCfg.SignalingURL,
 		sessionToken:   hex.EncodeToString(tokenBytes),
 		startTime:      time.Now(),
-		relayThreshold: 2.0,
-		joinToken:      initJoinToken,
 		wsClients:      make(map[*wsClient]bool),
 		eventLog:       make([]EventMessage, 0, 100),
-		pendingPings:   make(map[string]chan time.Duration),
+		bootstrapCodes: make(map[string]time.Time),
+		pings:          pingtracker.New(),
+		pingWaiters:    make(map[string]chan time.Duration),
 		httpClient:     newCoordinatorHTTPClient(),
 		localShellExec: remoteshell.NewSystemExecutor(),
 		tasks:          []ClusterTask{}, // Real empty task queue; no fake seed tasks
@@ -207,10 +348,12 @@ func NewServerState(n *node.Node, nCfg node.NodeConfig, gpuEnabled bool, gCfg gp
 
 	// Register event hooks from node
 	n.SetOnFleetPeerJoined(func(peerID string) {
+		s.invalidateFleetCache()
 		s.Broadcast("fleet_peer_joined", peerID, fmt.Sprintf("Peer '%s' registered with coordinator", peerID), nil)
 	})
 
 	n.SetOnFleetPeerLeft(func(peerID string) {
+		s.invalidateFleetCache()
 		s.Broadcast("fleet_peer_left", peerID, fmt.Sprintf("Peer '%s' disconnected from coordinator", peerID), nil)
 	})
 
@@ -225,27 +368,26 @@ func NewServerState(n *node.Node, nCfg node.NodeConfig, gpuEnabled bool, gCfg gp
 
 	n.SetOnStreamMessage(func(peerID string, data []byte) {
 		msg := string(data)
-		if strings.HasPrefix(msg, "__PING__:") {
-			ts := strings.TrimPrefix(msg, "__PING__:")
-			_ = n.SendStream(peerID, []byte("__PONG__:"+ts))
+		if pingID, ok := strings.CutPrefix(msg, "__PING__:"); ok {
+			if !s.pings.AllowIncomingPing(peerID, pingID, time.Now()) {
+				return
+			}
+			_ = n.SendStream(peerID, []byte("__PONG__:"+pingID))
 			return
 		}
-		if strings.HasPrefix(msg, "__PONG__:") {
-			parts := strings.Split(strings.TrimPrefix(msg, "__PONG__:"), ":")
-			if len(parts) >= 2 {
-				pingID := parts[1]
-				s.pingMu.Lock()
-				ch, ok := s.pendingPings[pingID]
-				s.pingMu.Unlock()
-				if ok && ch != nil {
-					if tsNano, err := strconv.ParseInt(parts[0], 10, 64); err == nil {
-						rtt := time.Duration(time.Now().UnixNano() - tsNano)
-						n.RecordPeerRTT(peerID, rtt)
-						select {
-						case ch <- rtt:
-						default:
-						}
-					}
+		if pingID, ok := strings.CutPrefix(msg, "__PONG__:"); ok {
+			rtt, valid := s.pings.CompletePong(peerID, pingID)
+			if !valid {
+				return
+			}
+			n.RecordPeerRTT(peerID, rtt)
+			s.pingWaitMu.Lock()
+			ch := s.pingWaiters[pingID]
+			s.pingWaitMu.Unlock()
+			if ch != nil {
+				select {
+				case ch <- rtt:
+				default:
 				}
 			}
 			return
@@ -274,44 +416,55 @@ func (s *ServerState) addTask(task ClusterTask) {
 	s.Broadcast("task_dispatched", "", fmt.Sprintf("Cluster task %s updated: %s", task.JobID, task.Status), task)
 }
 
-// Broadcast dispatches an event to all connected GUI browser/desktop windows.
+func (s *ServerState) removeWSClient(client *wsClient) {
+	if !client.closed.CompareAndSwap(false, true) {
+		return
+	}
+	s.wsMu.Lock()
+	delete(s.wsClients, client)
+	close(client.send)
+	s.wsMu.Unlock()
+	_ = client.conn.Close()
+}
+
+// Broadcast dispatches an event non-blockingly to all connected GUI browser/desktop windows.
 func (s *ServerState) Broadcast(eventType, peerID, message string, payload any) {
+	var evicted []*websocket.Conn
+
+	s.wsMu.Lock()
+	s.nextEventSeq++
 	evt := EventMessage{
+		Seq:       s.nextEventSeq,
 		Timestamp: time.Now(),
 		Type:      eventType,
 		PeerID:    peerID,
 		Message:   message,
 		Payload:   payload,
 	}
-
-	s.wsMu.Lock()
 	if len(s.eventLog) >= 200 {
 		s.eventLog = s.eventLog[1:]
 	}
 	s.eventLog = append(s.eventLog, evt)
 
-	clients := make([]*wsClient, 0, len(s.wsClients))
 	for client := range s.wsClients {
-		clients = append(clients, client)
+		select {
+		case client.send <- evt:
+		default:
+			if client.closed.CompareAndSwap(false, true) {
+				delete(s.wsClients, client)
+				close(client.send)
+				evicted = append(evicted, client.conn)
+			}
+		}
 	}
 	s.wsMu.Unlock()
 
-	for _, client := range clients {
-		client.writeMu.Lock()
-		_ = client.conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-		err := client.conn.WriteJSON(evt)
-		client.writeMu.Unlock()
-
-		if err != nil {
-			s.wsMu.Lock()
-			delete(s.wsClients, client)
-			s.wsMu.Unlock()
-			_ = client.conn.Close()
-		}
+	for _, conn := range evicted {
+		_ = conn.Close()
 	}
 }
 
-// authMiddleware enforces Origin checks, constant-time bearer token auth, HTTP method allowlists, and Content-Type validation.
+// authMiddleware enforces Origin checks, constant-time bearer/cookie token auth, HTTP method allowlists, and Content-Type validation.
 func (s *ServerState) authMiddleware(next http.HandlerFunc, allowedMethods ...string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		// 1. Origin header validation (if present)
@@ -320,7 +473,7 @@ func (s *ServerState) authMiddleware(next http.HandlerFunc, allowedMethods ...st
 			return
 		}
 
-		// 2. Token validation (Authorization: Bearer <token>; ?token= allowed ONLY on /api/events WebSocket upgrade)
+		// 2. Token validation: Authorization: Bearer <token>, uc_session cookie, or ?token= ONLY on /api/events WebSocket upgrade
 		s.mu.RLock()
 		expectedToken := s.sessionToken
 		s.mu.RUnlock()
@@ -328,8 +481,10 @@ func (s *ServerState) authMiddleware(next http.HandlerFunc, allowedMethods ...st
 		if expectedToken != "" {
 			token := ""
 			authHdr := r.Header.Get("Authorization")
-			if strings.HasPrefix(authHdr, "Bearer ") {
-				token = strings.TrimPrefix(authHdr, "Bearer ")
+			if after, ok := strings.CutPrefix(authHdr, "Bearer "); ok {
+				token = after
+			} else if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
+				token = c.Value
 			} else if r.URL.Path == "/api/events" {
 				token = r.URL.Query().Get("token")
 			}
@@ -342,13 +497,7 @@ func (s *ServerState) authMiddleware(next http.HandlerFunc, allowedMethods ...st
 
 		// 3. Enforce allowed HTTP methods
 		if len(allowedMethods) > 0 {
-			methodAllowed := false
-			for _, m := range allowedMethods {
-				if r.Method == m {
-					methodAllowed = true
-					break
-				}
-			}
+			methodAllowed := slices.Contains(allowedMethods, r.Method)
 			if !methodAllowed {
 				w.Header().Set("Allow", strings.Join(allowedMethods, ", "))
 				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -369,14 +518,22 @@ func (s *ServerState) authMiddleware(next http.HandlerFunc, allowedMethods ...st
 	}
 }
 
-// SetupRoutes registers all REST and WebSocket API endpoints wrapped in auth and method enforcement middleware.
+// SetupRoutes registers all REST, bootstrap, and WebSocket API endpoints.
 func (s *ServerState) SetupRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("/favicon.ico", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("/auth/bootstrap", s.handleAuthBootstrap)
 	mux.HandleFunc("/api/status", s.authMiddleware(s.handleStatus, http.MethodGet))
 	mux.HandleFunc("/api/coordinator/connect", s.authMiddleware(s.handleCoordinatorConnect, http.MethodPost))
 	mux.HandleFunc("/api/coordinator/status", s.authMiddleware(s.handleCoordinatorStatus, http.MethodGet))
 	mux.HandleFunc("/api/coordinator/settings", s.authMiddleware(s.handleCoordinatorSettings, http.MethodGet, http.MethodPost))
 	mux.HandleFunc("/api/worker/settings", s.authMiddleware(s.handleWorkerSettings, http.MethodGet, http.MethodPost))
-	mux.HandleFunc("/api/tasks", s.authMiddleware(s.handleTasks, http.MethodGet, http.MethodPost))
+	mux.HandleFunc("/api/tasks", s.authMiddleware(s.handleTasks, http.MethodGet))
 	mux.HandleFunc("/api/fleet", s.authMiddleware(s.handleFleet, http.MethodGet))
 	mux.HandleFunc("/api/peers", s.authMiddleware(s.handlePeers, http.MethodGet))
 	mux.HandleFunc("/api/peer/connect", s.authMiddleware(s.handlePeerConnect, http.MethodPost))
@@ -403,10 +560,52 @@ func writeJSON(w http.ResponseWriter, status int, data any) {
 	_ = json.NewEncoder(w).Encode(data)
 }
 
+func (s *ServerState) getCachedFleetNodes(ctx context.Context) ([]string, error) {
+	s.mu.RLock()
+	coordURL := s.coordinatorURL
+	authToken := s.nodeConfig.AuthToken
+	s.mu.RUnlock()
+
+	s.fleetCacheMu.Lock()
+	defer s.fleetCacheMu.Unlock()
+
+	if !s.fleetCacheAt.IsZero() &&
+		time.Since(s.fleetCacheAt) < 3*time.Second &&
+		s.fleetCacheCoordURL == coordURL &&
+		s.fleetCacheAuthToken == authToken {
+		cp := make([]string, len(s.fleetCacheNodes))
+		copy(cp, s.fleetCacheNodes)
+		return cp, nil
+	}
+
+	nodes, err := s.node.GetFleetNodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if nodes == nil {
+		nodes = []string{}
+	}
+	s.fleetCacheAt = time.Now()
+	s.fleetCacheCoordURL = coordURL
+	s.fleetCacheAuthToken = authToken
+	s.fleetCacheNodes = make([]string, len(nodes))
+	copy(s.fleetCacheNodes, nodes)
+
+	cp := make([]string, len(nodes))
+	copy(cp, nodes)
+	return cp, nil
+}
+
+func (s *ServerState) invalidateFleetCache() {
+	s.fleetCacheMu.Lock()
+	s.fleetCacheAt = time.Time{}
+	s.fleetCacheNodes = nil
+	s.fleetCacheMu.Unlock()
+}
+
 func (s *ServerState) handleStatus(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
 	coordURL := s.coordinatorURL
-	joinToken := s.joinToken
 	nodeID := s.nodeConfig.NodeID
 	poolID := s.nodeConfig.PoolID
 	s.mu.RUnlock()
@@ -417,7 +616,7 @@ func (s *ServerState) handleStatus(w http.ResponseWriter, r *http.Request) {
 		natRep = &nat.NATReport{NATType: nat.NATTypeUnknown}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
-	fleet, _ := s.node.GetFleetNodes(ctx)
+	fleet, _ := s.getCachedFleetNodes(ctx)
 	cancel()
 	peers := s.node.GetConnectedPeers()
 
@@ -428,7 +627,6 @@ func (s *ServerState) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"node_id":          nodeID,
 		"pool_id":          poolID,
 		"coordinator_url":  coordURL,
-		"join_token":       joinToken,
 		"storage":          usage,
 		"nat":              natRep,
 		"fleet_count":      len(fleet),
@@ -474,6 +672,7 @@ func (s *ServerState) handleCoordinatorConnect(w http.ResponseWriter, r *http.Re
 	s.coordCacheMu.Lock()
 	s.coordCache = coordProbeCache{}
 	s.coordCacheMu.Unlock()
+	s.invalidateFleetCache()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -495,22 +694,31 @@ func (s *ServerState) handleCoordinatorConnect(w http.ResponseWriter, r *http.Re
 	writeJSON(w, http.StatusOK, resp)
 }
 
+func coordinatorHTTPBaseURL(coordURL string) string {
+	u, err := url.Parse(coordURL)
+	if err != nil {
+		return strings.TrimSuffix(coordURL, "/ws")
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "wss":
+		u.Scheme = "https"
+	case "ws":
+		u.Scheme = "http"
+	}
+	u.Path = strings.TrimSuffix(strings.TrimRight(u.Path, "/"), "/ws")
+	u.RawQuery = ""
+	u.Fragment = ""
+	return strings.TrimSuffix(u.String(), "/")
+}
+
 func (s *ServerState) handleCoordinatorStatus(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
 	coordURL := s.coordinatorURL
 	startTime := s.startTime
-	relayThreshold := s.relayThreshold
-	joinToken := s.joinToken
 	authToken := s.nodeConfig.AuthToken
 	s.mu.RUnlock()
 
-	httpURL := coordURL
-	if strings.HasPrefix(httpURL, "wss://") {
-		httpURL = "https://" + strings.TrimPrefix(httpURL, "wss://")
-	} else if strings.HasPrefix(httpURL, "ws://") {
-		httpURL = "http://" + strings.TrimPrefix(httpURL, "ws://")
-	}
-	httpURL = strings.TrimSuffix(httpURL, "/ws")
+	httpURL := coordinatorHTTPBaseURL(coordURL)
 
 	client := s.httpClient
 	if client == nil {
@@ -546,25 +754,38 @@ func (s *ServerState) handleCoordinatorStatus(w http.ResponseWriter, r *http.Req
 			healthResp.Body.Close()
 			// Health succeeded; query coordinator /api/nodes
 			req, err := http.NewRequest("GET", httpURL+"/api/nodes", nil)
-			if err == nil {
+			if err != nil {
+				status = "DEGRADED"
+			} else {
 				if authToken != "" {
 					req.Header.Set("Authorization", "Bearer "+authToken)
 				}
 				nodesResp, err := client.Do(req)
-				if err == nil {
+				if err != nil {
+					status = "DEGRADED"
+				} else {
 					defer nodesResp.Body.Close()
-					if nodesResp.StatusCode == http.StatusOK {
+					switch nodesResp.StatusCode {
+					case http.StatusOK:
 						var nData struct {
 							Count int      `json:"count"`
 							Nodes []string `json:"nodes"`
 						}
 						if json.NewDecoder(nodesResp.Body).Decode(&nData) == nil {
 							fleetCount = nData.Count
-							nodeIDs = nData.Nodes
+							if nData.Nodes != nil {
+								nodeIDs = nData.Nodes
+							} else {
+								nodeIDs = []string{}
+							}
+						} else {
+							status = "DEGRADED"
 						}
-					} else if nodesResp.StatusCode == http.StatusUnauthorized {
+					case http.StatusUnauthorized:
 						status = "AUTH_REQUIRED"
 						authRequired = true
+					default:
+						status = "DEGRADED"
 					}
 				}
 			}
@@ -574,7 +795,7 @@ func (s *ServerState) handleCoordinatorStatus(w http.ResponseWriter, r *http.Req
 			}
 			// Remote HTTP probe failed or timed out; check locally cached fleet with fast timeout
 			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-			fleet, fErr := s.node.GetFleetNodes(ctx)
+			fleet, fErr := s.getCachedFleetNodes(ctx)
 			cancel()
 			if fErr == nil && len(fleet) > 0 {
 				fleetCount = len(fleet)
@@ -603,15 +824,27 @@ func (s *ServerState) handleCoordinatorStatus(w http.ResponseWriter, r *http.Req
 	connectedPeers := s.node.GetConnectedPeers()
 	directCount := 0
 	relayedCount := 0
-	var totalDirectRTT int64
+	unknownCount := 0
+	var totalRTTMs float64
+	rttSamples := 0
 	directNodes := []string{}
 	relayedNodes := []string{}
+	unknownNodes := []string{}
 
 	for _, p := range connectedPeers {
-		if m, ok := s.node.GetPathMetrics(p); ok && m.IsDirect {
+		m, ok := s.node.GetPathMetrics(p)
+		if !ok {
+			unknownCount++
+			unknownNodes = append(unknownNodes, p)
+			continue
+		}
+		if m.RTT > 0 {
+			totalRTTMs += float64(m.RTT.Microseconds()) / 1000.0
+			rttSamples++
+		}
+		if m.IsDirect {
 			directCount++
 			directNodes = append(directNodes, p)
-			totalDirectRTT += m.RTT.Milliseconds()
 		} else {
 			relayedCount++
 			relayedNodes = append(relayedNodes, p)
@@ -619,8 +852,8 @@ func (s *ServerState) handleCoordinatorStatus(w http.ResponseWriter, r *http.Req
 	}
 
 	avgRTT := 0.0
-	if directCount > 0 {
-		avgRTT = float64(totalDirectRTT) / float64(directCount)
+	if rttSamples > 0 {
+		avgRTT = totalRTTMs / float64(rttSamples)
 	}
 
 	uptimeDur := time.Since(startTime)
@@ -638,8 +871,8 @@ func (s *ServerState) handleCoordinatorStatus(w http.ResponseWriter, r *http.Req
 		coordHost = u.Host
 	} else {
 		trimmed := strings.TrimPrefix(strings.TrimPrefix(coordURL, "wss://"), "ws://")
-		if idx := strings.Index(trimmed, "/"); idx != -1 {
-			coordHost = trimmed[:idx]
+		if before, _, ok := strings.Cut(trimmed, "/"); ok {
+			coordHost = before
 		} else {
 			coordHost = trimmed
 		}
@@ -659,14 +892,13 @@ func (s *ServerState) handleCoordinatorStatus(w http.ResponseWriter, r *http.Req
 		"nat_type":            natType,
 		"fleet_count":         fleetCount,
 		"node_ids":            nodeIDs,
-		"join_token":          joinToken,
-		"relay_threshold":     relayThreshold,
 		"avg_rtt_ms":          avgRTT,
 		"direct_peers_count":  directCount,
 		"relayed_peers_count": relayedCount,
+		"unknown_peers_count": unknownCount,
 		"direct_nodes":        directNodes,
 		"relayed_nodes":       relayedNodes,
-		"throttled_count":     0,
+		"unknown_nodes":       unknownNodes,
 	})
 }
 
@@ -674,11 +906,8 @@ func (s *ServerState) handleCoordinatorSettings(w http.ResponseWriter, r *http.R
 	if r.Method == http.MethodPost {
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		var body struct {
-			RelayThreshold *float64 `json:"relay_threshold"`
-			RotateToken    bool     `json:"rotate_token"`
-			JoinToken      string   `json:"join_token"`
-			AuthToken      *string  `json:"auth_token"`
-			ClearAuthToken bool     `json:"clear_auth_token"`
+			AuthToken      *string `json:"auth_token"`
+			ClearAuthToken bool    `json:"clear_auth_token"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			http.Error(w, "invalid settings payload: "+err.Error(), http.StatusBadRequest)
@@ -686,23 +915,6 @@ func (s *ServerState) handleCoordinatorSettings(w http.ResponseWriter, r *http.R
 		}
 
 		s.mu.Lock()
-		if body.RelayThreshold != nil {
-			val := *body.RelayThreshold
-			if val < 0.5 || val > 5.0 {
-				s.mu.Unlock()
-				http.Error(w, "relay_threshold must be between 0.5 and 5.0", http.StatusBadRequest)
-				return
-			}
-			s.relayThreshold = val
-			s.node.SetFallbackTimeout(time.Duration(val * float64(time.Second)))
-		}
-		if body.RotateToken {
-			u := uuid.New()
-			s.joinToken = fmt.Sprintf("UC-%02X%02X-%02X%02X", u[0], u[1], u[2], u[3])
-		} else if body.JoinToken != "" {
-			s.joinToken = strings.TrimSpace(body.JoinToken)
-		}
-
 		tokenUpdated := false
 		if body.ClearAuthToken {
 			s.nodeConfig.AuthToken = ""
@@ -714,47 +926,48 @@ func (s *ServerState) handleCoordinatorSettings(w http.ResponseWriter, r *http.R
 			s.node.SetAuthToken(tok)
 			tokenUpdated = true
 		}
-		thresh := s.relayThreshold
-		token := s.joinToken
 		coordURL := s.coordinatorURL
 		authTokenSet := s.node.HasAuthToken()
 		s.mu.Unlock()
 
 		var reconnErr error
-		if tokenUpdated && coordURL != "" {
+		if tokenUpdated {
 			s.coordCacheMu.Lock()
 			s.coordCache = coordProbeCache{}
 			s.coordCacheMu.Unlock()
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			reconnErr = s.node.ReconnectSignaling(ctx, coordURL)
+			s.invalidateFleetCache()
+			if coordURL != "" {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				reconnErr = s.node.ReconnectSignaling(ctx, coordURL)
+			}
 		}
 
 		resp := map[string]any{
-			"relay_threshold": thresh,
-			"join_token":      token,
-			"auth_token_set":  authTokenSet,
+			"auth_token_set": authTokenSet,
 		}
 		if reconnErr != nil {
 			resp["reconnect_error"] = reconnErr.Error()
 		}
 
-		s.Broadcast("coordinator_settings_updated", "", fmt.Sprintf("Relay threshold set to %.1fs", thresh), resp)
+		msg := "Coordinator settings updated"
+		if body.ClearAuthToken {
+			msg = "Cluster auth token cleared"
+		} else if body.AuthToken != nil {
+			msg = "Cluster auth token updated"
+		}
+		s.Broadcast("coordinator_settings_updated", "", msg, resp)
 
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
 
 	s.mu.RLock()
-	thresh := s.relayThreshold
-	token := s.joinToken
 	authTokenSet := s.node.HasAuthToken()
 	s.mu.RUnlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"relay_threshold": thresh,
-		"join_token":      token,
-		"auth_token_set":  authTokenSet,
+		"auth_token_set": authTokenSet,
 	})
 }
 
@@ -785,16 +998,13 @@ func (s *ServerState) handleWorkerSettings(w http.ResponseWriter, r *http.Reques
 			clean = append(clean, trimmed)
 		}
 
+		s.mu.Lock()
+		s.codeExecAllowlist = append([]string(nil), clean...)
 		s.node.SetCodeAllowlist(clean...)
+		s.mu.Unlock()
 
 		allowlist := s.node.CodeAllowlist()
-		wildcard := false
-		for _, p := range allowlist {
-			if p == "*" {
-				wildcard = true
-				break
-			}
-		}
+		wildcard := slices.Contains(allowlist, "*")
 		state := map[string]any{
 			"code_allowlist":   allowlist,
 			"docker_active":    s.node.CodeExecutorActive(),
@@ -807,13 +1017,7 @@ func (s *ServerState) handleWorkerSettings(w http.ResponseWriter, r *http.Reques
 	}
 
 	allowlist := s.node.CodeAllowlist()
-	wildcard := false
-	for _, p := range allowlist {
-		if p == "*" {
-			wildcard = true
-			break
-		}
-	}
+	wildcard := slices.Contains(allowlist, "*")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"code_allowlist":   allowlist,
 		"docker_active":    s.node.CodeExecutorActive(),
@@ -822,27 +1026,6 @@ func (s *ServerState) handleWorkerSettings(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *ServerState) handleTasks(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodPost {
-		r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
-		var body ClusterTask
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			http.Error(w, "invalid task payload: "+err.Error(), http.StatusBadRequest)
-			return
-		}
-		if body.JobID == "" {
-			s.tasksMu.RLock()
-			taskCount := len(s.tasks)
-			s.tasksMu.RUnlock()
-			body.JobID = fmt.Sprintf("#JOB-%d", 8100+taskCount+1)
-		}
-		if body.Timestamp == "" {
-			body.Timestamp = time.Now().Format("15:04:05")
-		}
-		s.addTask(body)
-		writeJSON(w, http.StatusOK, body)
-		return
-	}
-
 	s.tasksMu.RLock()
 	tasksCopy := make([]ClusterTask, len(s.tasks))
 	copy(tasksCopy, s.tasks)
@@ -858,7 +1041,7 @@ func (s *ServerState) handleFleet(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	fleet, err := s.node.GetFleetNodes(ctx)
+	fleet, err := s.getCachedFleetNodes(ctx)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"nodes": []string{}})
 		return
@@ -962,21 +1145,25 @@ func (s *ServerState) handlePeerPing(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pingID := uuid.New().String()[:8]
+	pingID, err := s.pings.NewPing(body.PeerID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
 	respCh := make(chan time.Duration, 1)
 
-	s.pingMu.Lock()
-	s.pendingPings[pingID] = respCh
-	s.pingMu.Unlock()
+	s.pingWaitMu.Lock()
+	s.pingWaiters[pingID] = respCh
+	s.pingWaitMu.Unlock()
 
 	defer func() {
-		s.pingMu.Lock()
-		delete(s.pendingPings, pingID)
-		s.pingMu.Unlock()
+		s.pings.CancelPing(pingID)
+		s.pingWaitMu.Lock()
+		delete(s.pingWaiters, pingID)
+		s.pingWaitMu.Unlock()
 	}()
 
-	nowNano := fmt.Sprintf("%d", time.Now().UnixNano())
-	err := s.node.SendStream(body.PeerID, []byte(fmt.Sprintf("__PING__:%s:%s", nowNano, pingID)))
+	err = s.node.SendStream(body.PeerID, []byte("__PING__:"+pingID))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
@@ -1014,7 +1201,11 @@ func (s *ServerState) handlePeerStream(w http.ResponseWriter, r *http.Request) {
 
 	err := s.node.SendStream(body.PeerID, []byte(body.Message))
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		status := http.StatusInternalServerError
+		if errors.Is(err, transport.ErrMessageTooLarge) {
+			status = http.StatusRequestEntityTooLarge
+		}
+		writeJSON(w, status, map[string]any{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "sent", "peer_id": body.PeerID})
@@ -1035,7 +1226,7 @@ func (s *ServerState) handleGPUHipify(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Source string `json:"source"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Source == "" {
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.Source) == "" {
 		http.Error(w, "source code required", http.StatusBadRequest)
 		return
 	}
@@ -1047,6 +1238,7 @@ func (s *ServerState) handleGPUHipify(w http.ResponseWriter, r *http.Request) {
 func (s *ServerState) handleGPURun(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
 	var body struct {
+		Title      string `json:"title"`
 		TaskType   string `json:"task_type"`
 		SourceCode string `json:"source_code"`
 		Batches    int    `json:"batches"`
@@ -1056,8 +1248,17 @@ func (s *ServerState) handleGPURun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if body.Batches <= 0 {
+	body.TaskType = strings.ToLower(strings.TrimSpace(body.TaskType))
+	if body.TaskType != "inference" && body.TaskType != "training" {
+		http.Error(w, `task_type must be "inference" or "training"`, http.StatusBadRequest)
+		return
+	}
+
+	if body.Batches == 0 {
 		body.Batches = 20
+	} else if body.Batches < 0 || body.Batches > 500 {
+		http.Error(w, "batches must be between 1 and 500", http.StatusBadRequest)
+		return
 	}
 
 	req := gpu.GPUTaskRequest{
@@ -1085,9 +1286,18 @@ func (s *ServerState) handleGPURun(w http.ResponseWriter, r *http.Request) {
 	resp, err := s.node.ExecuteGPUTask(ctx, req)
 	durMs := time.Since(startGPU).Milliseconds()
 
-	status := "COMPLETED"
-	if err != nil {
-		status = "FAILED"
+	status := "FAILED"
+	if err == nil {
+		switch strings.ToLower(strings.TrimSpace(resp.Status)) {
+		case "completed":
+			status = "COMPLETED"
+		case "preempted":
+			status = "PREEMPTED"
+		case "rejected":
+			status = "REJECTED"
+		default:
+			status = "FAILED"
+		}
 	}
 	s.mu.RLock()
 	nodeID := s.nodeConfig.NodeID
@@ -1109,15 +1319,28 @@ func (s *ServerState) handleGPURun(w http.ResponseWriter, r *http.Request) {
 		backend += " (Simulated)"
 	}
 
+	exitCode := resp.ExitCode
+	taskErr := resp.Error
+	if err != nil && taskErr == "" {
+		taskErr = err.Error()
+	}
+
 	s.addTask(ClusterTask{
-		JobID:       req.JobID,
-		ClassAd:     fmt.Sprintf("%s && Task == %q", runnerLabel, body.TaskType),
-		TargetMatch: fmt.Sprintf("Matched -> %s (%s)", nodeID, backend),
-		StageDAG:    stageDAG,
-		Priority:    "P0 CRITICAL",
-		Status:      status,
-		DurationMs:  durMs,
-		Timestamp:   time.Now().Format("15:04:05"),
+		JobID:          req.JobID,
+		Title:          strings.TrimSpace(body.Title),
+		ClassAd:        fmt.Sprintf("%s && Task == %q", runnerLabel, body.TaskType),
+		TargetMatch:    fmt.Sprintf("Matched -> %s (%s)", nodeID, backend),
+		StageDAG:       stageDAG,
+		Priority:       "P0 CRITICAL",
+		Status:         status,
+		DurationMs:     durMs,
+		Timestamp:      time.Now().Format("15:04:05"),
+		ExitCode:       &exitCode,
+		Loss:           resp.Loss,
+		CheckpointBlob: resp.CheckpointBlob,
+		Diagnostic:     resp.DiagnosticMessage,
+		Error:          taskErr,
+		Simulated:      resp.Simulated,
 	})
 
 	if err != nil {
@@ -1127,31 +1350,69 @@ func (s *ServerState) handleGPURun(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func (s *ServerState) isPeerConnected(peerID string) bool {
-	for _, p := range s.node.GetConnectedPeers() {
-		if p == peerID {
-			return true
-		}
+func (s *ServerState) tryLazyAttachDocker(ctx context.Context, localNodeID string) bool {
+	if s.node.HasCodeExecutor() {
+		return true
 	}
-	return false
+	s.mu.RLock()
+	enabled := s.codeExecEnabled
+	s.mu.RUnlock()
+	if !enabled {
+		return false
+	}
+
+	s.dockerInitMu.Lock()
+	defer s.dockerInitMu.Unlock()
+	if s.node.HasCodeExecutor() {
+		return true
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := codeexec.CheckDocker(checkCtx); err != nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.codeExecEnabled {
+		return false
+	}
+	if s.node.HasCodeExecutor() {
+		return true
+	}
+	allowedPeers := append([]string(nil), s.codeExecAllowlist...)
+	s.node.SetCodeExecutor(codeexec.NewDockerExecutor(codeexec.Config{
+		DefaultTimeout: 10 * time.Second,
+		MaxTimeout:     time.Duration(codeexec.MaxTimeoutSeconds) * time.Second,
+		MaxConcurrent:  2,
+		OwnerID:        localNodeID,
+	}), allowedPeers...)
+	return true
+}
+
+func (s *ServerState) isPeerConnected(peerID string) bool {
+	return slices.Contains(s.node.GetConnectedPeers(), peerID)
 }
 
 func (s *ServerState) handleCodeRun(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
 	var body struct {
+		Title    string `json:"title"`
 		PeerID   string `json:"peer_id"`
 		Language string `json:"language"`
 		Source   string `json:"source"`
 		Stdin    string `json:"stdin"`
 		Timeout  int    `json:"timeout"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Source == "" {
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.Source) == "" {
 		http.Error(w, "language and source required", http.StatusBadRequest)
 		return
 	}
 
-	if body.Timeout <= 0 {
+	if body.Timeout == 0 {
 		body.Timeout = 10
+	} else if body.Timeout < 0 || body.Timeout > codeexec.MaxTimeoutSeconds {
+		http.Error(w, fmt.Sprintf("timeout must be between 1 and %d seconds", codeexec.MaxTimeoutSeconds), http.StatusBadRequest)
+		return
 	}
 
 	req := codeexec.Request{
@@ -1173,9 +1434,12 @@ func (s *ServerState) handleCodeRun(w http.ResponseWriter, r *http.Request) {
 
 	// If local node or local worker is selected:
 	if body.PeerID == "local" || body.PeerID == localNodeID || body.PeerID == "" {
-		if !s.node.HasCodeExecutor() {
+		if !s.node.HasCodeExecutor() && !s.tryLazyAttachDocker(ctx, localNodeID) {
+			errMsg := "Docker is not available or code execution is disabled on this worker. Start Docker Desktop (WSL2 backend) to execute Tier 2 containers locally, or target a connected fleet peer."
+			exitCode := -1
 			s.addTask(ClusterTask{
 				JobID:       req.JobID,
+				Title:       strings.TrimSpace(body.Title),
 				ClassAd:     fmt.Sprintf("SandboxTier == Tier2 && Lang == %q", body.Language),
 				TargetMatch: fmt.Sprintf("Matched -> %s (Local)", localNodeID),
 				StageDAG:    "CONTAINER_EXEC",
@@ -1183,13 +1447,15 @@ func (s *ServerState) handleCodeRun(w http.ResponseWriter, r *http.Request) {
 				Status:      "FAILED (NO_DOCKER)",
 				DurationMs:  0,
 				Timestamp:   time.Now().Format("15:04:05"),
+				ExitCode:    &exitCode,
+				Error:       errMsg,
 			})
-			writeJSON(w, http.StatusOK, map[string]any{
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{
 				"job_id":      req.JobID,
 				"language":    body.Language,
 				"exit_code":   -1,
 				"duration_ms": 0,
-				"error":       "Docker is not available or code execution is disabled on this worker. Start Docker Desktop (WSL2 backend) to execute Tier 2 containers locally, or target a connected fleet peer.",
+				"error":       errMsg,
 			})
 			return
 		}
@@ -1200,8 +1466,14 @@ func (s *ServerState) handleCodeRun(w http.ResponseWriter, r *http.Request) {
 		if err != nil || resp.ExitCode != 0 {
 			taskStatus = "FAILED"
 		}
+		exitCode := resp.ExitCode
+		taskErr := resp.Error
+		if err != nil && taskErr == "" {
+			taskErr = err.Error()
+		}
 		s.addTask(ClusterTask{
 			JobID:       req.JobID,
+			Title:       strings.TrimSpace(body.Title),
 			ClassAd:     fmt.Sprintf("SandboxTier == Tier2 && Lang == %q", body.Language),
 			TargetMatch: fmt.Sprintf("Matched -> %s (Local)", localNodeID),
 			StageDAG:    "CONTAINER_EXEC",
@@ -1209,6 +1481,10 @@ func (s *ServerState) handleCodeRun(w http.ResponseWriter, r *http.Request) {
 			Status:      taskStatus,
 			DurationMs:  durMs,
 			Timestamp:   time.Now().Format("15:04:05"),
+			Stdout:      capTaskOutput(resp.Stdout),
+			Stderr:      capTaskOutput(resp.Stderr),
+			ExitCode:    &exitCode,
+			Error:       taskErr,
 		})
 
 		if err != nil {
@@ -1227,8 +1503,11 @@ func (s *ServerState) handleCodeRun(w http.ResponseWriter, r *http.Request) {
 		_, err := s.node.ConnectPeer(connectCtx, body.PeerID)
 		cancelConnect()
 		if err != nil {
+			errMsg := fmt.Sprintf("Failed to auto-connect P2P WebRTC link with %s: %v", body.PeerID, err)
+			exitCode := -1
 			s.addTask(ClusterTask{
 				JobID:       req.JobID,
+				Title:       strings.TrimSpace(body.Title),
 				ClassAd:     fmt.Sprintf("SandboxTier == Tier2 && Lang == %q", body.Language),
 				TargetMatch: fmt.Sprintf("Matched -> %s", body.PeerID),
 				StageDAG:    "CONTAINER_EXEC",
@@ -1236,13 +1515,15 @@ func (s *ServerState) handleCodeRun(w http.ResponseWriter, r *http.Request) {
 				Status:      "FAILED (P2P_CONNECT)",
 				DurationMs:  time.Since(startRun).Milliseconds(),
 				Timestamp:   time.Now().Format("15:04:05"),
+				ExitCode:    &exitCode,
+				Error:       errMsg,
 			})
-			writeJSON(w, http.StatusOK, map[string]any{
+			writeJSON(w, http.StatusBadGateway, map[string]any{
 				"job_id":      req.JobID,
 				"language":    body.Language,
 				"exit_code":   -1,
 				"duration_ms": 0,
-				"error":       fmt.Sprintf("Failed to auto-connect P2P WebRTC link with %s: %v", body.PeerID, err),
+				"error":       errMsg,
 			})
 			return
 		}
@@ -1255,8 +1536,14 @@ func (s *ServerState) handleCodeRun(w http.ResponseWriter, r *http.Request) {
 	if err != nil || resp.ExitCode != 0 {
 		taskStatus = "FAILED"
 	}
+	exitCode := resp.ExitCode
+	taskErr := resp.Error
+	if err != nil && taskErr == "" {
+		taskErr = err.Error()
+	}
 	s.addTask(ClusterTask{
 		JobID:       req.JobID,
+		Title:       strings.TrimSpace(body.Title),
 		ClassAd:     fmt.Sprintf("SandboxTier == Tier2 && Lang == %q", body.Language),
 		TargetMatch: fmt.Sprintf("Matched -> %s", body.PeerID),
 		StageDAG:    "CONTAINER_EXEC",
@@ -1264,6 +1551,10 @@ func (s *ServerState) handleCodeRun(w http.ResponseWriter, r *http.Request) {
 		Status:      taskStatus,
 		DurationMs:  durMs,
 		Timestamp:   time.Now().Format("15:04:05"),
+		Stdout:      capTaskOutput(resp.Stdout),
+		Stderr:      capTaskOutput(resp.Stderr),
+		ExitCode:    &exitCode,
+		Error:       taskErr,
 	})
 
 	if err != nil {
@@ -1279,7 +1570,7 @@ func (s *ServerState) handleShellExec(w http.ResponseWriter, r *http.Request) {
 		PeerID  string `json:"peer_id"`
 		Command string `json:"command"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Command == "" {
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.Command) == "" {
 		http.Error(w, "command required", http.StatusBadRequest)
 		return
 	}
@@ -1297,13 +1588,13 @@ func (s *ServerState) handleShellExec(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.RLock()
-	enabled := s.nodeConfig.EnableRemoteShell
+	enabled := s.localShellEnabled
 	nodeID := s.nodeConfig.NodeID
 	s.mu.RUnlock()
 
 	if body.PeerID == "local" || body.PeerID == nodeID || body.PeerID == "" {
 		if !enabled {
-			writeJSON(w, http.StatusForbidden, map[string]any{"error": "local/remote shell execution is disabled (start with -enable-remote-shell to opt in)"})
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "local shell execution is disabled (start with -enable-local-shell to opt in)"})
 			return
 		}
 		executor := s.localShellExec
@@ -1325,7 +1616,7 @@ func (s *ServerState) handleShellExec(w http.ResponseWriter, r *http.Request) {
 		_, err := s.node.ConnectPeer(connectCtx, body.PeerID)
 		cancelConnect()
 		if err != nil {
-			writeJSON(w, http.StatusOK, remoteshell.ShellResponse{
+			writeJSON(w, http.StatusBadGateway, remoteshell.ShellResponse{
 				ExitCode: -1,
 				Error:    fmt.Sprintf("Failed to auto-connect P2P WebRTC link with %s: %v", body.PeerID, err),
 			})
@@ -1379,6 +1670,12 @@ func (s *ServerState) handleStorageGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	stat, statErr := s.node.StatBlob(blobID)
+	if statErr != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": statErr.Error()})
+		return
+	}
+
 	reader, err := s.node.GetBlob(blobID)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
@@ -1386,38 +1683,77 @@ func (s *ServerState) handleStorageGet(w http.ResponseWriter, r *http.Request) {
 	}
 	defer reader.Close()
 
-	// Read up to 512 KiB for viewer preview
-	buf := make([]byte, 512*1024)
-	n, _ := io.ReadFull(reader, buf)
-	content := string(buf[:n])
+	// Read up to 512 KiB for viewer preview (+1 sentinel byte to detect truncation)
+	const maxPreviewBytes = 512 * 1024
+	buf := make([]byte, maxPreviewBytes+1)
+	n, readErr := io.ReadFull(reader, buf)
+	if readErr != nil && readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("failed to read blob: %v", readErr)})
+		return
+	}
+	truncated := false
+	if n > maxPreviewBytes {
+		truncated = true
+		n = maxPreviewBytes
+	}
+
+	preview := buf[:n]
+	encoding := "utf-8"
+	var content string
+	if !utf8.Valid(preview) || bytes.ContainsRune(preview, 0) {
+		encoding = "base64"
+		content = base64.StdEncoding.EncodeToString(preview)
+	} else {
+		content = string(preview)
+	}
 
 	verified, verifyErr := s.node.VerifyBlob(blobID)
 	isValid := verified && verifyErr == nil
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"blob_id":    blobID,
-		"content":    content,
-		"size":       n,
-		"size_bytes": n,
-		"verified":   isValid,
-		"valid":      isValid,
+		"blob_id":       blobID,
+		"content":       content,
+		"encoding":      encoding,
+		"size":          stat.Size,
+		"size_bytes":    stat.Size,
+		"preview_bytes": n,
+		"truncated":     truncated,
+		"verified":      isValid,
+		"valid":         isValid,
 	})
 }
 
 func (s *ServerState) handleStoragePut(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 10<<20)
 	var body struct {
-		Content string `json:"content"`
+		Content  *string `json:"content"`
+		Encoding string  `json:"encoding"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Content == "" {
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Content == nil {
 		http.Error(w, "content required", http.StatusBadRequest)
 		return
 	}
 
+	var data []byte
+	switch strings.ToLower(strings.TrimSpace(body.Encoding)) {
+	case "", "utf-8", "utf8":
+		data = []byte(*body.Content)
+	case "base64":
+		decoded, err := base64.StdEncoding.DecodeString(*body.Content)
+		if err != nil {
+			http.Error(w, "invalid base64 content", http.StatusBadRequest)
+			return
+		}
+		data = decoded
+	default:
+		http.Error(w, "encoding must be \"utf-8\" or \"base64\"", http.StatusBadRequest)
+		return
+	}
+
 	// Compute real SHA-256 hash as blobID (64 hex characters)
-	h := sha256.Sum256([]byte(body.Content))
+	h := sha256.Sum256(data)
 	blobID := hex.EncodeToString(h[:])
-	size, err := s.node.PutBlob(blobID, strings.NewReader(body.Content))
+	size, err := s.node.PutBlob(blobID, bytes.NewReader(data))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
@@ -1440,7 +1776,7 @@ func (s *ServerState) handleStorageDel(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		BlobID string `json:"blob_id"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.BlobID == "" {
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.BlobID) == "" {
 		http.Error(w, "blob_id required", http.StatusBadRequest)
 		return
 	}
@@ -1463,6 +1799,26 @@ func (s *ServerState) handleStorageScrub(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{"status": "complete", "corrupted": corrupted})
 }
 
+func resolveSamplesDir(cwdDir, exePath string) string {
+	cwdSamples := filepath.Join(cwdDir, "samples")
+	if info, err := os.Stat(cwdSamples); err == nil && info.IsDir() {
+		return cwdSamples
+	}
+	if exePath != "" {
+		exeDir := filepath.Dir(exePath)
+		candidates := []string{
+			filepath.Join(exeDir, "..", "samples"),
+			filepath.Join(exeDir, "samples"),
+		}
+		for _, cand := range candidates {
+			if cInfo, cErr := os.Stat(cand); cErr == nil && cInfo.IsDir() {
+				return cand
+			}
+		}
+	}
+	return cwdSamples
+}
+
 func (s *ServerState) handleSamples(w http.ResponseWriter, r *http.Request) {
 	type SampleItem struct {
 		Name     string `json:"name"`
@@ -1473,10 +1829,20 @@ func (s *ServerState) handleSamples(w http.ResponseWriter, r *http.Request) {
 
 	samples := []SampleItem{}
 
+	cwd, _ := os.Getwd()
+	exePath, _ := os.Executable()
+	samplesDir := resolveSamplesDir(cwd, exePath)
+
 	// Dynamically scan samples/ directory recursively
-	_ = filepath.Walk("samples", func(path string, info os.FileInfo, err error) error {
+	_ = filepath.Walk(samplesDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil || info.IsDir() {
 			return nil
+		}
+
+		rel, relErr := filepath.Rel(samplesDir, path)
+		relSlash := ""
+		if relErr == nil {
+			relSlash = filepath.ToSlash(rel)
 		}
 
 		ext := strings.ToLower(filepath.Ext(path))
@@ -1485,7 +1851,7 @@ func (s *ServerState) handleSamples(w http.ResponseWriter, r *http.Request) {
 		switch ext {
 		case ".py":
 			lang = "python"
-			if strings.Contains(path, "security") {
+			if strings.HasPrefix(relSlash, "security/") {
 				cat = "Security (O2)"
 			} else {
 				cat = "Python Container (O2)"
@@ -1499,6 +1865,16 @@ func (s *ServerState) handleSamples(w http.ResponseWriter, r *http.Request) {
 		case ".cu":
 			lang = "cuda"
 			cat = "GPU Kernel (O3)"
+		case ".json":
+			lang = "json"
+			if strings.HasPrefix(relSlash, "gpu/") {
+				cat = "GPU Model (O3)"
+			} else {
+				cat = "Sample Data"
+			}
+		case ".txt":
+			lang = "text"
+			cat = "Sample Data"
 		default:
 			return nil
 		}
@@ -1523,41 +1899,75 @@ func (s *ServerState) handleEventsWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	client := &wsClient{conn: conn}
+	conn.SetReadLimit(wsReadLimitBytes)
+	_ = conn.SetReadDeadline(time.Now().Add(wsPongWait))
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(wsPongWait))
+	})
 
-	s.wsMu.Lock()
-	s.wsClients[client] = true
-	backlog := make([]EventMessage, len(s.eventLog))
-	copy(backlog, s.eventLog)
-	s.wsMu.Unlock()
-
-	// Send recent backlog without holding wsMu
-	for _, evt := range backlog {
-		client.writeMu.Lock()
-		_ = client.conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-		err := client.conn.WriteJSON(evt)
-		client.writeMu.Unlock()
-		if err != nil {
-			s.wsMu.Lock()
-			delete(s.wsClients, client)
-			s.wsMu.Unlock()
-			_ = conn.Close()
-			return
-		}
+	client := &wsClient{
+		conn: conn,
+		send: make(chan EventMessage, wsSendBufferCap),
 	}
 
-	defer func() {
-		s.wsMu.Lock()
-		delete(s.wsClients, client)
-		s.wsMu.Unlock()
-		_ = conn.Close()
+	s.wsMu.Lock()
+	backlog := make([]EventMessage, len(s.eventLog))
+	copy(backlog, s.eventLog)
+	var lastBacklogSeq uint64
+	if len(backlog) > 0 {
+		lastBacklogSeq = backlog[len(backlog)-1].Seq
+	}
+	s.wsClients[client] = true
+	s.wsMu.Unlock()
+
+	defer s.removeWSClient(client)
+
+	// Dedicated writer goroutine drains backlog in order, then live events + periodic pings.
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		defer s.removeWSClient(client)
+
+		for _, evt := range backlog {
+			if client.closed.Load() {
+				return
+			}
+			_ = conn.SetWriteDeadline(time.Now().Add(wsWriteWait))
+			if err := conn.WriteJSON(evt); err != nil {
+				return
+			}
+		}
+
+		ticker := time.NewTicker(wsPingPeriod)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case evt, ok := <-client.send:
+				if !ok {
+					return
+				}
+				if evt.Seq <= lastBacklogSeq {
+					continue
+				}
+				_ = conn.SetWriteDeadline(time.Now().Add(wsWriteWait))
+				if err := conn.WriteJSON(evt); err != nil {
+					return
+				}
+			case <-ticker.C:
+				if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(wsWriteWait)); err != nil {
+					return
+				}
+			}
+		}
 	}()
 
-	// Read pump to detect close
+	// Read pump to detect close and trigger pong handler updates.
 	for {
-		_, _, err := conn.ReadMessage()
-		if err != nil {
+		if _, _, err := conn.ReadMessage(); err != nil {
 			break
 		}
 	}
+	s.removeWSClient(client)
+	<-writerDone
 }

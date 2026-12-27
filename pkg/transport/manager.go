@@ -9,15 +9,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
+	"os"
+	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/pion/webrtc/v3"
+	"github.com/pion/webrtc/v4"
+	"github.com/unicompute/obj1/internal/iceurl"
 	"github.com/unicompute/obj1/pkg/instrumentation"
 	"github.com/unicompute/obj1/pkg/nat"
 	"github.com/unicompute/obj1/pkg/protocol"
@@ -30,40 +33,120 @@ type Manager struct {
 	mu                 sync.Mutex
 	cfg                Config
 	api                *webrtc.API
+	includeLoopback    bool
 	sigClient          *signaling.Client
 	tracker            *instrumentation.Tracker
 	privKey            ed25519.PrivateKey
 	pubKey             ed25519.PublicKey
 	pinnedPeerKeys     map[string]string // remotePeerID -> lowercase hex ed25519 pubkey
+	persistMu          sync.Mutex
 	dynamicTURNServers []TURNServerConfig
-	connections        map[string]*PeerConnection       // sessionID -> PeerConnection
-	peerSessions       map[string]string                // remotePeerID -> sessionID
+	connections        map[string]*PeerConnection           // sessionID -> PeerConnection
+	peerSessions       map[string]string                    // remotePeerID -> sessionID
 	pendingCandidates  map[string][]webrtc.ICECandidateInit // sessionID -> early ICE candidates
-	remoteDescSet      map[string]bool                  // sessionID -> whether SetRemoteDescription succeeded
+	remoteDescSet      map[string]bool                      // sessionID -> whether SetRemoteDescription succeeded
 	onNewConn          func(*PeerConnection)
 	closed             bool
 }
 
 const maxPendingCandidatesPerSession = 64
 
-// NewManager creates a new WebRTC transport manager with PDF-specified engine tuning.
-func NewManager(cfg Config, sigClient *signaling.Client, tracker *instrumentation.Tracker) (*Manager, error) {
+// newWebRTCAPI constructs a WebRTC API with UniCompute's engine tuning.
+// In pion/ice/v4, SetInterfaceFilter also constrains TURN relay client bind
+// addresses to surviving interfaces; includeLoopback is enabled only when a
+// loopback TURN server (127.0.0.0/8, ::1, localhost) is configured so normal
+// nodes never gather/advertise loopback host candidates or probe public STUN/TURN
+// from 127.0.0.1.
+func newWebRTCAPI(includeLoopback bool) *webrtc.API {
 	settingEngine := webrtc.SettingEngine{}
 
 	// Fix 1: SCTP receive buffer at 16 MiB (PDF Section 6.3)
 	settingEngine.SetSCTPMaxReceiveBufferSize(16 * 1024 * 1024)
 
-	// Section 6.3 note: In Pion v3, SCTP transport defaults to 64 KB message size;
+	// Section 6.3 note: In Pion v4, SCTP transport defaults to 64 KB message size;
 	// chunk streaming frames are segmented at 60 KiB in SendChunk to prevent truncation.
 
 	// Fix 3: 15-second keepalive intervals to prevent home router NAT mapping timeouts (PDF Section 5 & 6.1)
 	settingEngine.SetICETimeouts(20*time.Second, 25*time.Second, 15*time.Second)
 
-	// Fix 4: Host candidates from virtual adapters pruned via SetInterfaceFilter (PDF Section 6.3)
-	settingEngine.SetInterfaceFilter(nat.InterfaceFilter())
+	// Fix 4: Host candidates from virtual adapters pruned via SetInterfaceFilter (PDF Section 6.3).
+	if includeLoopback {
+		settingEngine.SetIncludeLoopbackCandidate(true)
+		baseFilter := nat.InterfaceFilter()
+		settingEngine.SetInterfaceFilter(func(name string) bool {
+			lower := strings.ToLower(name)
+			if lower == "lo" || lower == "lo0" || (strings.Contains(lower, "loopback") && !strings.Contains(lower, "npcap")) {
+				return true
+			}
+			return baseFilter(name)
+		})
+	} else {
+		settingEngine.SetInterfaceFilter(nat.InterfaceFilter())
+	}
 
-	// Setting up the API
-	api := webrtc.NewAPI(webrtc.WithSettingEngine(settingEngine))
+	return webrtc.NewAPI(webrtc.WithSettingEngine(settingEngine))
+}
+
+func hasLoopbackTURNURL(rawURL string) bool {
+	for part := range strings.SplitSeq(rawURL, ",") {
+		cleaned := iceurl.CleanHostPort(part, "3478")
+		if cleaned == "" {
+			continue
+		}
+		host, _, err := net.SplitHostPort(cleaned)
+		if err != nil {
+			continue
+		}
+		host = strings.TrimSuffix(host, ".")
+		if strings.EqualFold(host, "localhost") {
+			return true
+		}
+		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+			return true
+		}
+	}
+	return false
+}
+
+func hasLoopbackTURNConfigs(servers []TURNServerConfig) bool {
+	for _, ts := range servers {
+		if hasLoopbackTURNURL(ts.URL) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasLoopbackICEServers(servers []webrtc.ICEServer) bool {
+	for _, s := range servers {
+		if s.Username == "" && s.Credential == nil {
+			continue
+		}
+		for _, u := range s.URLs {
+			lower := strings.ToLower(strings.TrimSpace(u))
+			if strings.HasPrefix(lower, "turn:") || strings.HasPrefix(lower, "turns:") {
+				if hasLoopbackTURNURL(u) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// NewManager creates a new WebRTC transport manager with PDF-specified engine tuning.
+func NewManager(cfg Config, sigClient *signaling.Client, tracker *instrumentation.Tracker) (*Manager, error) {
+	includeLoopback := hasLoopbackTURNConfigs(cfg.TURNServers)
+	if !includeLoopback && sigClient != nil {
+		for _, ts := range sigClient.TURNServers() {
+			if hasLoopbackTURNURL(ts.URL) {
+				includeLoopback = true
+				break
+			}
+		}
+	}
+
+	api := newWebRTCAPI(includeLoopback)
 
 	if tracker == nil {
 		tracker = instrumentation.NewTracker()
@@ -88,6 +171,7 @@ func NewManager(cfg Config, sigClient *signaling.Client, tracker *instrumentatio
 	m := &Manager{
 		cfg:               cfg,
 		api:               api,
+		includeLoopback:   includeLoopback,
 		sigClient:         sigClient,
 		tracker:           tracker,
 		privKey:           privKey,
@@ -98,6 +182,8 @@ func NewManager(cfg Config, sigClient *signaling.Client, tracker *instrumentatio
 		pendingCandidates: make(map[string][]webrtc.ICECandidateInit),
 		remoteDescSet:     make(map[string]bool),
 	}
+	m.loadPinnedPeerKeys()
+	m.bindSignalingTURNRefresh(sigClient)
 
 	return m, nil
 }
@@ -141,79 +227,7 @@ func (m *Manager) getSignalingClient() *signaling.Client {
 // (e.g., stun:host:port, turn:host:port), resolving missing schemes, trimming double-slash syntax,
 // bracketing IPv6 literals, and handling query parameters.
 func formatICEURL(rawURL string, defaultScheme string) string {
-	rawURL = strings.TrimSpace(rawURL)
-	if rawURL == "" {
-		return ""
-	}
-
-	scheme := strings.TrimSuffix(strings.ToLower(defaultScheme), ":")
-	rest := rawURL
-
-	lower := strings.ToLower(rawURL)
-	switch {
-	case strings.HasPrefix(lower, "stun://"):
-		scheme = "stun"
-		rest = rawURL[7:]
-	case strings.HasPrefix(lower, "stuns://"):
-		scheme = "stuns"
-		rest = rawURL[8:]
-	case strings.HasPrefix(lower, "turn://"):
-		scheme = "turn"
-		rest = rawURL[7:]
-	case strings.HasPrefix(lower, "turns://"):
-		scheme = "turns"
-		rest = rawURL[8:]
-	case strings.HasPrefix(lower, "stun:"):
-		scheme = "stun"
-		rest = rawURL[5:]
-	case strings.HasPrefix(lower, "stuns:"):
-		scheme = "stuns"
-		rest = rawURL[6:]
-	case strings.HasPrefix(lower, "turn:"):
-		scheme = "turn"
-		rest = rawURL[5:]
-	case strings.HasPrefix(lower, "turns:"):
-		scheme = "turns"
-		rest = rawURL[6:]
-	default:
-		if strings.HasPrefix(rawURL, "//") {
-			rest = rawURL[2:]
-		}
-	}
-
-	rest = strings.TrimSpace(rest)
-	if rest == "" {
-		return ""
-	}
-
-	// Extract query parameter if present (e.g., ?transport=tcp)
-	var query string
-	if qIdx := strings.Index(rest, "?"); qIdx != -1 {
-		query = rest[qIdx:]
-		rest = strings.TrimSpace(rest[:qIdx])
-		if rest == "" {
-			return ""
-		}
-	}
-
-	// Normalize IPv6 literals to ensure proper bracketing required by RFC 7064/7065 and Pion
-	if !strings.HasPrefix(rest, "[") {
-		if ip := net.ParseIP(rest); ip != nil && strings.Contains(rest, ":") {
-			// Unbracketed IPv6 without port (e.g., 2001:db8::1 or ::1)
-			rest = "[" + rest + "]"
-		} else if lastColon := strings.LastIndex(rest, ":"); lastColon != -1 {
-			// Check for unbracketed IPv6 with port (e.g., 2001:db8::1:19302)
-			possibleIP := rest[:lastColon]
-			possiblePort := rest[lastColon+1:]
-			if ip := net.ParseIP(possibleIP); ip != nil && strings.Contains(possibleIP, ":") {
-				if _, err := strconv.Atoi(possiblePort); err == nil {
-					rest = "[" + possibleIP + "]:" + possiblePort
-				}
-			}
-		}
-	}
-
-	return scheme + ":" + rest + query
+	return iceurl.FormatICEURL(rawURL, defaultScheme)
 }
 
 // buildICEServers converts config STUN and TURN entries (plus coordinator-issued TURN credentials) to Pion ICEServers.
@@ -223,7 +237,7 @@ func (m *Manager) buildICEServers() []webrtc.ICEServer {
 	if len(m.cfg.STUNServers) > 0 {
 		var stunURLs []string
 		for _, s := range m.cfg.STUNServers {
-			for _, part := range strings.Split(s, ",") {
+			for part := range strings.SplitSeq(s, ",") {
 				formatted := formatICEURL(part, "stun")
 				if formatted != "" {
 					stunURLs = append(stunURLs, formatted)
@@ -257,7 +271,7 @@ func (m *Manager) buildICEServers() []webrtc.ICEServer {
 	seenTURN := make(map[string]struct{}, len(allTURN))
 	for _, turn := range allTURN {
 		var turnURLs []string
-		for _, part := range strings.Split(turn.URL, ",") {
+		for part := range strings.SplitSeq(turn.URL, ",") {
 			formatted := formatICEURL(part, "turn")
 			if formatted != "" {
 				turnURLs = append(turnURLs, formatted)
@@ -297,14 +311,109 @@ func (m *Manager) PublicKey() ed25519.PublicKey {
 	return nil
 }
 
+func (m *Manager) pinnedKeysPath() string {
+	if m.cfg.StorageDir == "" {
+		return ""
+	}
+	return filepath.Join(m.cfg.StorageDir, "peer_keys.json")
+}
+
+func (m *Manager) loadPinnedPeerKeys() {
+	path := m.pinnedKeysPath()
+	if path == "" {
+		return
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var loaded map[string]string
+	if err := json.Unmarshal(data, &loaded); err != nil {
+		return
+	}
+	for peerID, hexKey := range loaded {
+		norm := strings.ToLower(strings.TrimSpace(hexKey))
+		if peerID == "" {
+			continue
+		}
+		if b, err := hex.DecodeString(norm); err == nil && len(b) == ed25519.PublicKeySize {
+			m.pinnedPeerKeys[peerID] = norm
+		}
+	}
+}
+
+func (m *Manager) persistPinnedPeerKeys(snapshot map[string]string) error {
+	path := m.pinnedKeysPath()
+	if path == "" {
+		return nil
+	}
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(snapshot, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), "peer_keys-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func (m *Manager) copyPinnedPeerKeysLocked() map[string]string {
+	cp := make(map[string]string, len(m.pinnedPeerKeys))
+	maps.Copy(cp, m.pinnedPeerKeys)
+	return cp
+}
+
 // PinPeerKey pre-seeds or pins a remote peer's Ed25519 public key for DTLS fingerprint verification.
 func (m *Manager) PinPeerKey(peerID string, pubKey ed25519.PublicKey) error {
 	if peerID == "" || len(pubKey) != ed25519.PublicKeySize {
 		return errors.New("invalid peerID or ed25519 public key")
 	}
+	norm := strings.ToLower(hex.EncodeToString(pubKey))
 	m.mu.Lock()
-	m.pinnedPeerKeys[peerID] = strings.ToLower(hex.EncodeToString(pubKey))
+	prev, existed := m.pinnedPeerKeys[peerID]
+	changed := !existed || prev != norm
+	m.pinnedPeerKeys[peerID] = norm
+	var snap map[string]string
+	if changed && m.cfg.StorageDir != "" {
+		snap = m.copyPinnedPeerKeysLocked()
+	}
 	m.mu.Unlock()
+	if snap != nil {
+		return m.persistPinnedPeerKeys(snap)
+	}
 	return nil
 }
 
@@ -329,11 +438,16 @@ func extractDTLSFingerprints(sdp string) string {
 	return strings.Join(fps, "\n")
 }
 
-func (m *Manager) signSDPPayload(sessionID, sdpType, sdpStr string) (protocol.SDPPayload, error) {
+func dtlsTranscript(senderID, targetID, sessionID, sdpType, fp string) []byte {
+	return []byte("unicompute-dtls-v1\n" + senderID + "\n" + targetID + "\n" + sessionID + "\n" + sdpType + "\n" + fp)
+}
+
+func (m *Manager) signSDPPayload(remotePeerID, sessionID, sdpType, sdpStr string) (protocol.SDPPayload, error) {
 	fp := extractDTLSFingerprints(sdpStr)
 	if fp == "" {
 		return protocol.SDPPayload{}, errors.New("local SDP missing DTLS fingerprint")
 	}
+	transcript := dtlsTranscript(m.cfg.NodeID, remotePeerID, sessionID, sdpType, fp)
 
 	m.mu.Lock()
 	priv := m.privKey
@@ -344,10 +458,10 @@ func (m *Manager) signSDPPayload(sessionID, sdpType, sdpStr string) (protocol.SD
 
 	var sigBytes []byte
 	if len(priv) == ed25519.PrivateKeySize {
-		sigBytes = ed25519.Sign(priv, []byte(fp))
+		sigBytes = ed25519.Sign(priv, transcript)
 	} else if sigClient != nil {
 		pub = sigClient.PublicKey()
-		sigBytes = sigClient.Sign([]byte(fp))
+		sigBytes = sigClient.Sign(transcript)
 	} else {
 		return protocol.SDPPayload{}, errors.New("no ed25519 identity key available to sign DTLS fingerprint")
 	}
@@ -362,7 +476,7 @@ func (m *Manager) signSDPPayload(sessionID, sdpType, sdpStr string) (protocol.SD
 	}, nil
 }
 
-func (m *Manager) verifyAndPinDTLS(remotePeerID string, sdp protocol.SDPPayload) error {
+func (m *Manager) verifyAndPinDTLS(remotePeerID, sessionID, sdpType string, sdp protocol.SDPPayload) error {
 	if remotePeerID == "" {
 		return errors.New("remote peer ID is required for DTLS identity verification")
 	}
@@ -379,7 +493,8 @@ func (m *Manager) verifyAndPinDTLS(remotePeerID string, sdp protocol.SDPPayload)
 	if err != nil || len(sigBytes) != ed25519.SignatureSize {
 		return errors.New("missing or invalid DTLS fingerprint signature in SDP")
 	}
-	if !ed25519.Verify(ed25519.PublicKey(pubBytes), []byte(fp), sigBytes) {
+	transcript := dtlsTranscript(remotePeerID, m.cfg.NodeID, sessionID, sdpType, fp)
+	if !ed25519.Verify(ed25519.PublicKey(pubBytes), transcript, sigBytes) {
 		return errors.New("DTLS fingerprint signature verification failed")
 	}
 
@@ -390,31 +505,54 @@ func (m *Manager) verifyAndPinDTLS(remotePeerID string, sdp protocol.SDPPayload)
 	m.mu.Unlock()
 
 	if sigClient != nil {
-		if knownPub, ok := sigClient.GetPeerPublicKey(remotePeerID); ok {
-			if !bytes.Equal(knownPub, pubBytes) {
-				return fmt.Errorf("DTLS public key mismatch for peer %s against signaling identity", remotePeerID)
-			}
+		knownPub, ok := sigClient.GetPeerPublicKey(remotePeerID)
+		if !ok {
+			qCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, _ = sigClient.QueryPeers(qCtx)
+			cancel()
+			knownPub, ok = sigClient.GetPeerPublicKey(remotePeerID)
+		}
+		if !ok {
+			return fmt.Errorf("peer %s identity key not attested by coordinator", remotePeerID)
+		}
+		if !bytes.Equal(knownPub, pubBytes) {
+			return fmt.Errorf("DTLS public key mismatch for peer %s against signaling identity", remotePeerID)
 		}
 	}
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if pinnedPub, ok := m.pinnedPeerKeys[remotePeerID]; ok && pinnedPub != normPub {
+	pinnedPub, existed := m.pinnedPeerKeys[remotePeerID]
+	if existed && pinnedPub != normPub {
+		m.mu.Unlock()
 		return fmt.Errorf("DTLS public key mismatch for peer %s against pinned key", remotePeerID)
 	}
 	m.pinnedPeerKeys[remotePeerID] = normPub
+	var snap map[string]string
+	if !existed && m.cfg.StorageDir != "" {
+		snap = m.copyPinnedPeerKeysLocked()
+	}
+	m.mu.Unlock()
+
+	if snap != nil {
+		if err := m.persistPinnedPeerKeys(snap); err != nil {
+			return fmt.Errorf("failed to persist pinned peer key: %w", err)
+		}
+	}
 	return nil
 }
 
 func (m *Manager) bindPeerConnectionLifecycle(conn *PeerConnection, remotePeerID, sessionID string) {
 	conn.setOnInternalStateChange(func(state webrtc.PeerConnectionState) {
 		switch state {
+		case webrtc.PeerConnectionStateConnected:
+			conn.clearRestarting()
 		case webrtc.PeerConnectionStateDisconnected:
 			sig := m.getSignalingClient()
 			if sig != nil && sig.IsConnected() {
 				go m.triggerICERestart(remotePeerID, sessionID, conn)
 			}
 		case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed:
+			conn.clearRestarting()
 			m.removeSession(remotePeerID, sessionID)
 		}
 	})
@@ -432,10 +570,11 @@ func (m *Manager) triggerICERestart(remotePeerID, sessionID string, conn *PeerCo
 	conn.restarting = true
 	conn.restartMu.Unlock()
 
+	keepRestarting := false
 	defer func() {
-		conn.restartMu.Lock()
-		conn.restarting = false
-		conn.restartMu.Unlock()
+		if !keepRestarting {
+			conn.clearRestarting()
+		}
 	}()
 
 	m.mu.Lock()
@@ -463,11 +602,20 @@ func (m *Manager) triggerICERestart(remotePeerID, sessionID string, conn *PeerCo
 	if err := conn.PC.SetLocalDescription(offer); err != nil {
 		return
 	}
-	sdpPayloadObj, err := m.signSDPPayload(sessionID, offer.Type.String(), offer.SDP)
+	sdpPayloadObj, err := m.signSDPPayload(remotePeerID, sessionID, offer.Type.String(), offer.SDP)
 	if err != nil {
 		return
 	}
 	raw, _ := json.Marshal(sdpPayloadObj)
+	keepRestarting = true
+	conn.restartMu.Lock()
+	if conn.restartTimer != nil {
+		conn.restartTimer.Stop()
+	}
+	conn.restartTimer = time.AfterFunc(10*time.Second, func() {
+		conn.clearRestarting()
+	})
+	conn.restartMu.Unlock()
 	_ = sig.Send(protocol.Envelope{
 		Type:     protocol.MsgSDPOffer,
 		SenderID: m.cfg.NodeID,
@@ -482,13 +630,17 @@ func (m *Manager) ConnectPeer(ctx context.Context, targetPeerID string) (*PeerCo
 		return nil, fmt.Errorf("invalid target peer ID: %q", targetPeerID)
 	}
 
+	if existing, ok := m.GetConnection(targetPeerID); ok && existing != nil && existing.isHealthyAndOpen() {
+		return existing, nil
+	}
+
 	sessionID := uuid.New().String()
 
 	webrtcCfg := webrtc.Configuration{
 		ICEServers: m.buildICEServers(),
 	}
 
-	pc, err := m.api.NewPeerConnection(webrtcCfg)
+	pc, err := m.apiForICEServers(webrtcCfg.ICEServers).NewPeerConnection(webrtcCfg)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create PeerConnection: %w", err)
 	}
@@ -499,19 +651,27 @@ func (m *Manager) ConnectPeer(ctx context.Context, targetPeerID string) (*PeerCo
 	conn.setCGNATFlags(m.cfg.IsBehindCGNAT, false)
 	conn.setupHandlers()
 
+	var supersededConn *PeerConnection
 	m.mu.Lock()
 	if oldSessionID, exists := m.peerSessions[targetPeerID]; exists && oldSessionID != sessionID {
 		if oldConn, ok := m.connections[oldSessionID]; ok {
+			supersededConn = oldConn
 			delete(m.connections, oldSessionID)
-			go func(c *PeerConnection) {
-				_ = c.Close()
-			}(oldConn)
 		}
+		delete(m.pendingCandidates, oldSessionID)
+		delete(m.remoteDescSet, oldSessionID)
 	}
 	m.connections[sessionID] = conn
 	m.peerSessions[targetPeerID] = sessionID
 	onConnHandler := m.onNewConn
 	m.mu.Unlock()
+
+	if supersededConn != nil {
+		supersededConn.markSuperseded(conn)
+		go func(c *PeerConnection) {
+			_ = c.Close()
+		}(supersededConn)
+	}
 
 	m.bindPeerConnectionLifecycle(conn, targetPeerID, sessionID)
 
@@ -605,7 +765,7 @@ func (m *Manager) ConnectPeer(ctx context.Context, targetPeerID string) (*PeerCo
 		return waitSupersededWinner(winner)
 	}
 	if sig := m.getSignalingClient(); sig != nil {
-		sdpPayloadObj, err := m.signSDPPayload(sessionID, offer.Type.String(), offer.SDP)
+		sdpPayloadObj, err := m.signSDPPayload(targetPeerID, sessionID, offer.Type.String(), offer.SDP)
 		if err != nil {
 			m.removeSession(targetPeerID, sessionID)
 			_ = conn.Close()
@@ -670,7 +830,10 @@ func (m *Manager) HandleSignalingEnvelope(env protocol.Envelope) error {
 }
 
 func (m *Manager) handleOffer(remotePeerID string, sdp protocol.SDPPayload) error {
-	if err := m.verifyAndPinDTLS(remotePeerID, sdp); err != nil {
+	if sdp.Type != "" && !strings.EqualFold(sdp.Type, "offer") {
+		return fmt.Errorf("unexpected SDP type %q for offer", sdp.Type)
+	}
+	if err := m.verifyAndPinDTLS(remotePeerID, sdp.SessionID, "offer", sdp); err != nil {
 		return err
 	}
 
@@ -703,6 +866,19 @@ func (m *Manager) handleOffer(remotePeerID string, sdp protocol.SDPPayload) erro
 		if err := existingConn.PC.SetRemoteDescription(offer); err != nil {
 			return err
 		}
+
+		m.mu.Lock()
+		m.remoteDescSet[sdp.SessionID] = true
+		queuedCandidates := m.pendingCandidates[sdp.SessionID]
+		delete(m.pendingCandidates, sdp.SessionID)
+		m.mu.Unlock()
+
+		for _, init := range queuedCandidates {
+			if err := existingConn.PC.AddICECandidate(init); err != nil {
+				return err
+			}
+		}
+
 		answer, err := existingConn.PC.CreateAnswer(nil)
 		if err != nil {
 			return err
@@ -711,7 +887,7 @@ func (m *Manager) handleOffer(remotePeerID string, sdp protocol.SDPPayload) erro
 			return err
 		}
 		if sig := m.getSignalingClient(); sig != nil {
-			ansObj, err := m.signSDPPayload(sdp.SessionID, answer.Type.String(), answer.SDP)
+			ansObj, err := m.signSDPPayload(remotePeerID, sdp.SessionID, answer.Type.String(), answer.SDP)
 			if err != nil {
 				return err
 			}
@@ -746,7 +922,7 @@ func (m *Manager) handleOffer(remotePeerID string, sdp protocol.SDPPayload) erro
 		ICEServers: m.buildICEServers(),
 	}
 
-	pc, err := m.api.NewPeerConnection(webrtcCfg)
+	pc, err := m.apiForICEServers(webrtcCfg.ICEServers).NewPeerConnection(webrtcCfg)
 	if err != nil {
 		return err
 	}
@@ -759,7 +935,7 @@ func (m *Manager) handleOffer(remotePeerID string, sdp protocol.SDPPayload) erro
 	m.mu.Lock()
 	if oldSessionID, exists := m.peerSessions[remotePeerID]; exists && oldSessionID != sdp.SessionID {
 		if oldConn, ok := m.connections[oldSessionID]; ok && oldConn != nil {
-			if oldConn.isOutboundOfferPending() && !(m.cfg.NodeID < remotePeerID) {
+			if oldConn.isOutboundOfferPending() && m.cfg.NodeID >= remotePeerID {
 				m.mu.Unlock()
 				_ = conn.Close()
 				return nil
@@ -858,7 +1034,7 @@ func (m *Manager) handleOffer(remotePeerID string, sdp protocol.SDPPayload) erro
 	}
 
 	if sig := m.getSignalingClient(); sig != nil {
-		ansObj, err := m.signSDPPayload(sdp.SessionID, answer.Type.String(), answer.SDP)
+		ansObj, err := m.signSDPPayload(remotePeerID, sdp.SessionID, answer.Type.String(), answer.SDP)
 		if err != nil {
 			m.removeSession(remotePeerID, sdp.SessionID)
 			_ = conn.Close()
@@ -892,7 +1068,10 @@ func (m *Manager) handleAnswer(remotePeerID string, sdp protocol.SDPPayload) err
 	if expectedPeer == "" {
 		expectedPeer = remotePeerID
 	}
-	if err := m.verifyAndPinDTLS(expectedPeer, sdp); err != nil {
+	if sdp.Type != "" && !strings.EqualFold(sdp.Type, "answer") {
+		return fmt.Errorf("unexpected SDP type %q for answer", sdp.Type)
+	}
+	if err := m.verifyAndPinDTLS(expectedPeer, sdp.SessionID, "answer", sdp); err != nil {
 		return err
 	}
 
@@ -1013,14 +1192,21 @@ func (m *Manager) Close() error {
 	for peerID := range m.peerSessions {
 		peerIDs = append(peerIDs, peerID)
 	}
+	conns := make([]*PeerConnection, 0, len(m.connections))
 	for _, conn := range m.connections {
-		_ = conn.Close()
+		if conn != nil {
+			conns = append(conns, conn)
+		}
 	}
 	m.connections = make(map[string]*PeerConnection)
 	m.peerSessions = make(map[string]string)
 	m.pendingCandidates = make(map[string][]webrtc.ICECandidateInit)
 	m.remoteDescSet = make(map[string]bool)
 	m.mu.Unlock()
+
+	for _, conn := range conns {
+		_ = conn.Close()
+	}
 
 	if m.tracker != nil {
 		for _, peerID := range peerIDs {
@@ -1031,21 +1217,87 @@ func (m *Manager) Close() error {
 	return nil
 }
 
+func (m *Manager) bindSignalingTURNRefresh(sig *signaling.Client) {
+	if sig == nil {
+		return
+	}
+	sig.SetOnTURNRefresh(func(servers []protocol.TURNServerInfo) {
+		turns := make([]TURNServerConfig, 0, len(servers))
+		for _, ts := range servers {
+			turns = append(turns, TURNServerConfig{
+				URL:        ts.URL,
+				Username:   ts.Username,
+				Credential: ts.Credential,
+			})
+		}
+		m.SetDynamicTURNServers(turns)
+	})
+}
+
+// apiForICEServers returns a WebRTC API matching whether the given ICE servers
+// require loopback access for a local TURN relay.
+func (m *Manager) apiForICEServers(servers []webrtc.ICEServer) *webrtc.API {
+	needLoopback := hasLoopbackICEServers(servers)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if needLoopback != m.includeLoopback {
+		m.includeLoopback = needLoopback
+		m.api = newWebRTCAPI(needLoopback)
+	}
+	return m.api
+}
+
+func (m *Manager) refreshAPILoopback() {
+	sig := m.getSignalingClient()
+	var sigTURN []protocol.TURNServerInfo
+	if sig != nil {
+		sigTURN = sig.TURNServers()
+	}
+
+	m.mu.Lock()
+	needLoopback := hasLoopbackTURNConfigs(m.cfg.TURNServers) || hasLoopbackTURNConfigs(m.dynamicTURNServers)
+	if !needLoopback {
+		for _, ts := range sigTURN {
+			if hasLoopbackTURNURL(ts.URL) {
+				needLoopback = true
+				break
+			}
+		}
+	}
+	if needLoopback != m.includeLoopback {
+		m.includeLoopback = needLoopback
+		m.api = newWebRTCAPI(needLoopback)
+	}
+	m.mu.Unlock()
+}
+
 // SetSignalingClient dynamically updates the signaling client instance.
 func (m *Manager) SetSignalingClient(sig *signaling.Client) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.sigClient = sig
 	if len(m.privKey) == 0 && sig != nil {
 		m.pubKey = sig.PublicKey()
 	}
+	m.mu.Unlock()
+	m.bindSignalingTURNRefresh(sig)
+	m.refreshAPILoopback()
 }
 
 // SetDynamicTURNServers replaces coordinator-issued TURN server configurations.
 func (m *Manager) SetDynamicTURNServers(servers []TURNServerConfig) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.dynamicTURNServers = append([]TURNServerConfig(nil), servers...)
+	m.mu.Unlock()
+	m.refreshAPILoopback()
+}
+
+// DynamicTURNServers returns a copy of coordinator-issued dynamic TURN servers.
+func (m *Manager) DynamicTURNServers() []TURNServerConfig {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	res := make([]TURNServerConfig, len(m.dynamicTURNServers))
+	copy(res, m.dynamicTURNServers)
+	return res
 }
 
 // SetLocalCGNAT updates whether the local node is behind RFC 6598 CGNAT.

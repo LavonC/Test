@@ -47,42 +47,57 @@ func main() {
 	ptxFile := "samples/gpu/inline_ptx.cu"
 
 	// 2a. Portable Kernel
-	portableSrc, _ := os.ReadFile(portableFile)
-	resPortable := hipify.TranslateCUDAToHIP(string(portableSrc))
-	if !resPortable.Success || !resPortable.Report.TargetAMDSupported {
-		fmt.Println("  [FAIL] Expected portable vectorAdd to pass AMD analysis.")
+	portableSrc, err := os.ReadFile(portableFile)
+	if err != nil {
+		fmt.Printf("  [FAIL] Could not read %s: %v\n", portableFile, err)
 		allPassed = false
 	} else {
-		fmt.Printf("  -> Portable kernel: %d lines, %d replacements (cudaMalloc -> hipMalloc verified)\n",
-			resPortable.Report.TotalLines, resPortable.ReplacementsMade)
-		fmt.Println("  [PASS] Portable kernel translated to HIP successfully.")
+		resPortable := hipify.TranslateCUDAToHIP(string(portableSrc))
+		if !resPortable.Success || !resPortable.Report.TargetAMDSupported {
+			fmt.Println("  [FAIL] Expected portable vectorAdd to pass AMD analysis.")
+			allPassed = false
+		} else {
+			fmt.Printf("  -> Portable kernel: %d lines, %d replacements (cudaMalloc -> hipMalloc verified)\n",
+				resPortable.Report.TotalLines, resPortable.ReplacementsMade)
+			fmt.Println("  [PASS] Portable kernel translated to HIP successfully.")
+		}
 	}
 
 	// 2b. Warp Intrinsics Blocker
-	warpSrc, _ := os.ReadFile(warpFile)
-	resWarp := hipify.TranslateCUDAToHIP(string(warpSrc))
-	if resWarp.Success || resWarp.Report.TargetAMDSupported {
-		fmt.Println("  [FAIL] Expected warp reduction with __shfl_down_sync to be rejected for AMD.")
+	warpSrc, err := os.ReadFile(warpFile)
+	if err != nil {
+		fmt.Printf("  [FAIL] Could not read %s: %v\n", warpFile, err)
 		allPassed = false
 	} else {
-		fmt.Printf("  -> Warp blocker caught: %d issue(s) detected. Action=%s\n",
-			len(resWarp.Report.Issues), resWarp.Report.SuggestedAction)
-		for _, iss := range resWarp.Report.Issues {
-			fmt.Printf("     * Line %d: [%s] %s\n", iss.LineNumber, iss.Construct, iss.Reason)
+		resWarp := hipify.TranslateCUDAToHIP(string(warpSrc))
+		if resWarp.Success || resWarp.Report.TargetAMDSupported {
+			fmt.Println("  [FAIL] Expected warp reduction with __shfl_down_sync to be rejected for AMD.")
+			allPassed = false
+		} else {
+			fmt.Printf("  -> Warp blocker caught: %d issue(s) detected. Action=%s\n",
+				len(resWarp.Report.Issues), resWarp.Report.SuggestedAction)
+			for _, iss := range resWarp.Report.Issues {
+				fmt.Printf("     * Line %d: [%s] %s\n", iss.LineNumber, iss.Construct, iss.Reason)
+			}
+			fmt.Println("  [PASS] Warp reduction correctly blocked with diagnostic notification.")
 		}
-		fmt.Println("  [PASS] Warp reduction correctly blocked with diagnostic notification.")
 	}
 
 	// 2c. Inline PTX Blocker
-	ptxSrc, _ := os.ReadFile(ptxFile)
-	resPTX := hipify.TranslateCUDAToHIP(string(ptxSrc))
-	if resPTX.Success || resPTX.Report.TargetAMDSupported {
-		fmt.Println("  [FAIL] Expected inline PTX to be rejected for AMD.")
+	ptxSrc, err := os.ReadFile(ptxFile)
+	if err != nil {
+		fmt.Printf("  [FAIL] Could not read %s: %v\n", ptxFile, err)
 		allPassed = false
 	} else {
-		fmt.Printf("  -> Inline PTX caught: %d issue(s) detected. Action=%s\n",
-			len(resPTX.Report.Issues), resPTX.Report.SuggestedAction)
-		fmt.Println("  [PASS] Inline PTX correctly blocked from execution on AMD.")
+		resPTX := hipify.TranslateCUDAToHIP(string(ptxSrc))
+		if resPTX.Success || resPTX.Report.TargetAMDSupported {
+			fmt.Println("  [FAIL] Expected inline PTX to be rejected for AMD.")
+			allPassed = false
+		} else {
+			fmt.Printf("  -> Inline PTX caught: %d issue(s) detected. Action=%s\n",
+				len(resPTX.Report.Issues), resPTX.Report.SuggestedAction)
+			fmt.Println("  [PASS] Inline PTX correctly blocked from execution on AMD.")
+		}
 	}
 
 	// 3. Win32 JobObject Sandbox Governance Verification

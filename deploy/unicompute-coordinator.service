@@ -13,7 +13,9 @@ ExecStart=/opt/unicompute/unicompute-coordinator \
     -public-ip ${PUBLIC_IP} \
     -realm unicompute.edu \
     -turn=true \
-    -turn-port 3478
+    -turn-port 3478 \
+    -turn-min-port 49152 \
+    -turn-max-port 49252
 Restart=always
 RestartSec=5s
 LimitNOFILE=65536

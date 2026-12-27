@@ -1,4 +1,4 @@
-// Package relay provides standalone/legacy TURN and contributor relay servers.
+// Package relay provides standalone/legacy TURN relay server support.
 // EmbeddedTURN is not auto-invoked by transport.Manager.ConnectPeer.
 package relay
 
@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/pion/turn/v2"
+	"github.com/pion/turn/v5"
 )
 
 // TURNConfig holds settings for an embedded TURN server.
@@ -27,7 +27,7 @@ type TURNConfig struct {
 	MaxPort  uint16
 }
 
-// EmbeddedTURN wraps pion/turn/v2 for local and coordinator-embedded relay capabilities.
+// EmbeddedTURN wraps pion/turn/v5 for local and coordinator-embedded relay capabilities.
 type EmbeddedTURN struct {
 	mu     sync.Mutex
 	server *turn.Server
@@ -44,18 +44,46 @@ func NewEmbeddedTURN(cfg TURNConfig) (*EmbeddedTURN, error) {
 	if cfg.PublicIP == "" {
 		cfg.PublicIP = "127.0.0.1"
 	}
+	relayIP := net.ParseIP(cfg.PublicIP)
+	if relayIP == nil {
+		return nil, fmt.Errorf("invalid TURN PublicIP %q", cfg.PublicIP)
+	}
+	if cfg.MinPort == 0 {
+		cfg.MinPort = 49152
+	}
+	if cfg.MaxPort == 0 {
+		cfg.MaxPort = 49252
+	}
+	if cfg.MinPort < 1024 {
+		return nil, fmt.Errorf("invalid TURN MinPort %d: must be >= 1024", cfg.MinPort)
+	}
+	if cfg.MinPort > cfg.MaxPort {
+		return nil, fmt.Errorf("invalid TURN port range %d-%d: MinPort must be <= MaxPort", cfg.MinPort, cfg.MaxPort)
+	}
 
-	udpListener, err := net.ListenPacket("udp4", "0.0.0.0:"+strconv.Itoa(cfg.Port))
+	network := "udp4"
+	bindAddr := "0.0.0.0"
+	if relayIP.To4() == nil {
+		network = "udp6"
+		bindAddr = "::"
+	}
+
+	udpListener, err := net.ListenPacket(network, net.JoinHostPort(bindAddr, strconv.Itoa(cfg.Port)))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create TURN UDP listener on port %d: %w", cfg.Port, err)
 	}
 
 	turnServer, err := turn.NewServer(turn.ServerConfig{
 		Realm: cfg.Realm,
-		AuthHandler: func(username string, realm string, srcAddr net.Addr) ([]byte, bool) {
+		AuthHandler: func(ra *turn.RequestAttributes) (string, []byte, bool) {
+			if ra == nil {
+				return "", nil, false
+			}
+			username := ra.Username
+			realm := ra.Realm
 			// Check static configured users first
 			if pw, ok := cfg.Users[username]; ok {
-				return turn.GenerateAuthKey(username, realm, pw), true
+				return username, turn.GenerateAuthKey(username, realm, pw), true
 			}
 
 			// Support standard coturn-compatible REST credentials if secret is configured
@@ -67,19 +95,21 @@ func NewEmbeddedTURN(cfg TURNConfig) (*EmbeddedTURN, error) {
 						mac := hmac.New(sha1.New, []byte(cfg.Secret))
 						mac.Write([]byte(username))
 						pw := base64.StdEncoding.EncodeToString(mac.Sum(nil))
-						return turn.GenerateAuthKey(username, realm, pw), true
+						return username, turn.GenerateAuthKey(username, realm, pw), true
 					}
 				}
 			}
 
-			return nil, false
+			return "", nil, false
 		},
 		PacketConnConfigs: []turn.PacketConnConfig{
 			{
 				PacketConn: udpListener,
-				RelayAddressGenerator: &turn.RelayAddressGeneratorStatic{
-					RelayAddress: net.ParseIP(cfg.PublicIP),
-					Address:      "0.0.0.0",
+				RelayAddressGenerator: &turn.RelayAddressGeneratorPortRange{
+					RelayAddress: relayIP,
+					Address:      bindAddr,
+					MinPort:      cfg.MinPort,
+					MaxPort:      cfg.MaxPort,
 				},
 			},
 		},

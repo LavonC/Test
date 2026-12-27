@@ -1,15 +1,16 @@
-// language: Go, file: pkg/remoteshell/executor.go, runtime: Go 1.22+, target: Windows/Linux/macOS
+// language: Go, file: pkg/remoteshell/executor.go, runtime: Go 1.27, target: Windows/Linux/macOS
+
 package remoteshell
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"os"
 	"os/exec"
 	"runtime"
-	"sync"
 	"time"
+
+	"github.com/unicompute/obj1/internal/capbuf"
 )
 
 const (
@@ -18,40 +19,15 @@ const (
 )
 
 type cappedBuffer struct {
-	mu        sync.Mutex
-	buf       bytes.Buffer
-	limit     int
-	truncated bool
+	*capbuf.Buffer
 }
 
 func newCappedBuffer(limit int) *cappedBuffer {
-	return &cappedBuffer{limit: limit}
-}
-
-func (b *cappedBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	remaining := b.limit - b.buf.Len()
-	if remaining > 0 {
-		if remaining > len(p) {
-			remaining = len(p)
-		}
-		_, _ = b.buf.Write(p[:remaining])
-	}
-	if len(p) > remaining {
-		b.truncated = true
-	}
-	return len(p), nil
+	return &cappedBuffer{Buffer: capbuf.New(limit)}
 }
 
 func (b *cappedBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	str := b.buf.String()
-	if b.truncated {
-		str += "\n[output truncated]"
-	}
-	return str
+	return b.StringWithNotice("\n[output truncated]")
 }
 
 // Executor defines interface for executing shell commands locally.
@@ -88,10 +64,7 @@ func (e *SystemExecutor) Execute(ctx context.Context, req ShellRequest) ShellRes
 		}
 	}
 
-	timeoutMs := req.TimeoutMs
-	if timeoutMs <= 0 {
-		timeoutMs = 30000 // default 30-second timeout
-	}
+	timeoutMs := clampShellTimeout(req.TimeoutMs)
 
 	execCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMs)*time.Millisecond)
 	defer cancel()
@@ -111,7 +84,7 @@ func (e *SystemExecutor) Execute(ctx context.Context, req ShellRequest) ShellRes
 	cmd.Stdout = stdoutBuf
 	cmd.Stderr = stderrBuf
 
-	runErr := cmd.Run()
+	runErr := runCommandWithProcessGroup(execCtx, cmd)
 	elapsed := time.Since(start).Milliseconds()
 
 	resp := ShellResponse{
@@ -122,8 +95,7 @@ func (e *SystemExecutor) Execute(ctx context.Context, req ShellRequest) ShellRes
 	}
 
 	if runErr != nil {
-		var exitErr *exec.ExitError
-		if errors.As(runErr, &exitErr) {
+		if exitErr, ok := errors.AsType[*exec.ExitError](runErr); ok {
 			resp.ExitCode = exitErr.ExitCode()
 		} else {
 			resp.ExitCode = -1
@@ -139,6 +111,16 @@ func (e *SystemExecutor) Execute(ctx context.Context, req ShellRequest) ShellRes
 	}
 
 	return resp
+}
+
+func clampShellTimeout(timeoutMs int64) int64 {
+	if timeoutMs <= 0 {
+		return 30000 // default 30-second timeout
+	}
+	if timeoutMs > MaxShellTimeoutMs {
+		return MaxShellTimeoutMs
+	}
+	return timeoutMs
 }
 
 // buildCommand selects the appropriate interpreter based on OS and requested shell type.

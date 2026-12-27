@@ -1,9 +1,13 @@
-// language: Go, file: pkg/remoteshell/executor_test.go, runtime: Go 1.22+, target: Windows/Linux/macOS
+// language: Go, file: pkg/remoteshell/executor_test.go, runtime: Go 1.27, target: Windows/Linux/macOS
 package remoteshell
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -156,8 +160,8 @@ func TestSystemExecutor_OutputCapped(t *testing.T) {
 	if !strings.HasSuffix(str, "\n[output truncated]") {
 		t.Errorf("expected string to end with truncation notice")
 	}
-	if buf.buf.Len() > 1024 {
-		t.Errorf("expected buffer len <= 1024, got %d", buf.buf.Len())
+	if buf.Len() > 1024 {
+		t.Errorf("expected buffer len <= 1024, got %d", buf.Len())
 	}
 
 	executor := NewSystemExecutor()
@@ -200,7 +204,7 @@ func TestSystemExecutor_ConcurrencyLimitBusy(t *testing.T) {
 	}
 
 	var wg sync.WaitGroup
-	for i := 0; i < DefaultMaxConcurrentShells; i++ {
+	for i := range DefaultMaxConcurrentShells {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
@@ -293,5 +297,145 @@ func TestEncodeResponse_FitsSCTPFrameLimit(t *testing.T) {
 	}
 	if !strings.Contains(decoded.Stdout, "[output truncated]") || !strings.Contains(decoded.Stderr, "[output truncated]") {
 		t.Fatalf("expected both stdout and stderr to be capped with truncation notice")
+	}
+}
+
+func TestSystemExecutor_ChildProcessKilledOnTimeout(t *testing.T) {
+	exec := NewSystemExecutor()
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+
+	var cmdStr string
+	var shellType ShellType
+	if runtime.GOOS == "windows" {
+		shellType = ShellPowerShell
+		// Spawn a long-lived child process, record its PID, and block until timeout
+		escaped := strings.ReplaceAll(pidFile, `'`, `''`)
+		cmdStr = fmt.Sprintf(
+			"$p = Start-Process -FilePath 'cmd.exe' -ArgumentList '/c','ping -n 30 127.0.0.1 >nul' -PassThru -NoNewWindow; [System.IO.File]::WriteAllText('%s', [string]$p.Id); Start-Sleep -Seconds 30",
+			escaped,
+		)
+	} else {
+		shellType = ShellSh
+		cmdStr = fmt.Sprintf("sleep 30 & echo $! > %q; wait", pidFile)
+	}
+
+	req := ShellRequest{
+		ExecID:    "test-orphan-kill",
+		Command:   cmdStr,
+		ShellType: shellType,
+		TimeoutMs: 1200,
+	}
+
+	start := time.Now()
+	resp := exec.Execute(context.Background(), req)
+	elapsed := time.Since(start)
+
+	if !strings.Contains(resp.Error, "timed out") {
+		t.Fatalf("expected timeout error, got exit=%d err=%q stderr=%q", resp.ExitCode, resp.Error, resp.Stderr)
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("Execute hung waiting on orphaned child process: elapsed=%v", elapsed)
+	}
+
+	rawPID, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("failed to read child PID file %s: %v", pidFile, err)
+	}
+	childPID, err := strconv.Atoi(strings.TrimSpace(string(rawPID)))
+	if err != nil || childPID <= 0 {
+		t.Fatalf("invalid child PID %q: %v", string(rawPID), err)
+	}
+
+	// Poll briefly to allow OS process termination to complete
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if !isProcessAlive(childPID) {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("orphaned child process PID %d survived shell timeout", childPID)
+}
+
+func TestDecodeRequest_Limits(t *testing.T) {
+	t.Run("reject oversized frame", func(t *testing.T) {
+		req := ShellRequest{
+			ExecID:  "exec-oversize",
+			Command: strings.Repeat("a", MaxShellRequestBytes),
+		}
+		if _, err := EncodeRequest(req); err == nil {
+			t.Fatal("expected EncodeRequest to reject oversized request")
+		}
+		rawWire := []byte(PrefixShellReq + `{"exec_id":"exec-oversize","command":"` + strings.Repeat("a", MaxShellRequestBytes) + `"}`)
+		if len(rawWire) <= MaxShellRequestBytes {
+			t.Fatalf("expected raw frame > %d bytes, got %d", MaxShellRequestBytes, len(rawWire))
+		}
+		if _, err := DecodeRequest(rawWire); err == nil {
+			t.Fatal("expected DecodeRequest to reject oversized raw request frame")
+		}
+	})
+
+	t.Run("reject empty exec_id", func(t *testing.T) {
+		if _, err := EncodeRequest(ShellRequest{ExecID: "   ", Command: "whoami"}); err == nil {
+			t.Fatal("expected EncodeRequest to reject empty exec_id")
+		}
+		rawWire := []byte(PrefixShellReq + `{"exec_id":"   ","command":"whoami"}`)
+		if _, err := DecodeRequest(rawWire); err == nil {
+			t.Fatal("expected DecodeRequest to reject empty exec_id")
+		}
+	})
+
+	t.Run("reject oversized exec_id", func(t *testing.T) {
+		bigID := strings.Repeat("x", MaxExecIDLen+1)
+		if _, err := EncodeRequest(ShellRequest{ExecID: bigID, Command: "whoami"}); err == nil {
+			t.Fatal("expected EncodeRequest to reject oversized exec_id")
+		}
+		rawWire := []byte(PrefixShellReq + `{"exec_id":"` + bigID + `","command":"whoami"}`)
+		if _, err := DecodeRequest(rawWire); err == nil {
+			t.Fatal("expected DecodeRequest to reject oversized exec_id")
+		}
+	})
+
+	t.Run("reject empty command", func(t *testing.T) {
+		if _, err := EncodeRequest(ShellRequest{ExecID: "exec-empty-cmd", Command: "  "}); err == nil {
+			t.Fatal("expected EncodeRequest to reject empty command")
+		}
+		rawWire := []byte(PrefixShellReq + `{"exec_id":"exec-empty-cmd","command":"  "}`)
+		if _, err := DecodeRequest(rawWire); err == nil {
+			t.Fatal("expected DecodeRequest to reject empty command")
+		}
+	})
+
+	t.Run("accept boundary exec_id", func(t *testing.T) {
+		wire, err := EncodeRequest(ShellRequest{
+			ExecID:  strings.Repeat("x", MaxExecIDLen),
+			Command: "whoami",
+		})
+		if err != nil {
+			t.Fatalf("EncodeRequest failed: %v", err)
+		}
+		if _, err := DecodeRequest(wire); err != nil {
+			t.Fatalf("expected boundary exec_id (%d bytes) to succeed, got: %v", MaxExecIDLen, err)
+		}
+	})
+}
+
+func TestClampShellTimeout(t *testing.T) {
+	cases := []struct {
+		in   int64
+		want int64
+	}{
+		{-100, 30000},
+		{0, 30000},
+		{500, 500},
+		{30000, 30000},
+		{MaxShellTimeoutMs, MaxShellTimeoutMs},
+		{MaxShellTimeoutMs + 1, MaxShellTimeoutMs},
+		{999999, MaxShellTimeoutMs},
+	}
+	for _, tc := range cases {
+		if got := clampShellTimeout(tc.in); got != tc.want {
+			t.Errorf("clampShellTimeout(%d) = %d, want %d", tc.in, got, tc.want)
+		}
 	}
 }

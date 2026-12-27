@@ -13,7 +13,8 @@ Open the following ports on your cloud provider security group / firewall:
 | **443** | TCP | Secure WebSocket Signaling (`wss://your-domain/ws`) & Web UI | Inbound |
 | **80** | TCP | HTTP-01 Let's Encrypt automated TLS certificate issuance | Inbound |
 | **3478** | UDP | STUN & Embedded TURN server (NAT Traversal Relay) | Inbound |
-| **8080** | TCP | Direct WebSocket signaling (optional if using reverse proxy) | Inbound |
+| **49152–49252** | UDP | Embedded TURN relay allocation port range | Inbound |
+| **8080** | TCP | Direct WebSocket signaling (optional if using reverse proxy; bound to `127.0.0.1` in Docker Compose) | Inbound |
 
 ---
 
@@ -54,9 +55,9 @@ docker compose ps
 curl https://coordinator.yourdomain.com/health
 # Response: {"status":"healthy","service":"unicompute-coordinator"}
 
-# Check online fleet nodes
-curl https://coordinator.yourdomain.com/api/nodes
-# Response: {"count":0,"nodes":[]}
+# Check online fleet nodes (requires cluster auth token)
+curl -H "Authorization: Bearer <your-cluster-secret>" https://coordinator.yourdomain.com/api/nodes
+# Response: {"count":0,"nodes":[],"public_keys":{}}
 ```
 
 ---
@@ -72,10 +73,11 @@ chmod +x deploy/setup-ubuntu.sh
 ```
 
 The script will automatically:
-1. Configure UFW firewall rules (TCP 80, 443; UDP 3478).
-2. Install Go 1.22+.
+1. Configure UFW firewall rules (TCP 80, 443; UDP 3478, 49152–49252).
+2. Install Go 1.27.5 (`amd64` or `arm64`).
 3. Compile `unicompute-coordinator` into `/opt/unicompute/`.
-4. Install and start the `unicompute-coordinator.service` systemd daemon.
+4. Generate and persist `UNICOMPUTE_AUTH_TOKEN` and `UNICOMPUTE_TURN_SECRET`, and configure `UNICOMPUTE_PINNED_KEYS=/opt/unicompute/pinned_keys.json` in `/etc/default/unicompute-coordinator`.
+5. Install and start the `unicompute-coordinator.service` systemd daemon.
 
 ### 2. Inspect Service Status
 ```bash
@@ -95,12 +97,12 @@ Once your cloud coordinator is online, any student laptop in the world can conne
 
 ### Secure TLS (with Domain & Caddy/Nginx)
 ```powershell
-.\bin\unicompute-node.exe -id student-laptop-1 -signaling wss://coordinator.yourdomain.com/ws
+.\bin\unicompute-node.exe -id student-laptop-1 -signaling wss://coordinator.yourdomain.com/ws -auth-token <your-cluster-secret>
 ```
 
 ### Direct IP (No Domain)
 ```powershell
-.\bin\unicompute-node.exe -id student-laptop-1 -signaling ws://YOUR_SERVER_PUBLIC_IP:8080/ws
+.\bin\unicompute-node.exe -id student-laptop-1 -signaling ws://YOUR_SERVER_PUBLIC_IP:8080/ws -auth-token <your-cluster-secret>
 ```
 
 ---

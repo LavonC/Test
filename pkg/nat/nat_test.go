@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pion/stun"
+	"github.com/pion/stun/v4"
 )
 
 func TestIsCGNAT(t *testing.T) {
@@ -73,12 +73,20 @@ func TestIsVirtualInterface(t *testing.T) {
 		{"tap0", true},
 		{"tun1", true},
 		{"vboxnet0", true},
+		{"br-a1b2c3", true},
+		{"veth1234", true},
+		{"virbr0", true},
+		{"cni0", true},
+		{"utun3", true},
+		{"lo", true},
 		{"Loopback Pseudo-Interface 1", true},
 		{"Ethernet 2", false},
 		{"Wi-Fi", false},
 		{"eth0", false},
 		{"en0", false},
+		{"enp3s0", false},
 		{"wlan0", false},
+		{"wlp2s0", false},
 	}
 
 	for _, tt := range tests {
@@ -101,6 +109,7 @@ func TestIsTransientSocketError(t *testing.T) {
 	err1 := errors.New("read udp 127.0.0.1:54321: wsarecvfrom: An established connection was aborted by the software in your host machine. (10054)")
 	err2 := errors.New("read udp 127.0.0.1:54321: network reset (10052)")
 	err3 := errors.New("i/o timeout")
+	errPortCollision := errors.New("read udp 127.0.0.1:10054: i/o timeout")
 
 	if !IsTransientSocketError(err1) {
 		t.Errorf("expected 10054 to be recognized as transient")
@@ -110,6 +119,9 @@ func TestIsTransientSocketError(t *testing.T) {
 	}
 	if IsTransientSocketError(err3) {
 		t.Errorf("expected timeout not to be transient socket reset")
+	}
+	if IsTransientSocketError(errPortCollision) {
+		t.Errorf("expected ephemeral port :10054: with i/o timeout NOT to be classified as transient socket reset")
 	}
 }
 
@@ -478,5 +490,67 @@ func TestClassifier_PortVarianceCheckedBeforeDirect(t *testing.T) {
 	}
 	if rep.NATType != NATTypeSymmetric {
 		t.Fatalf("expected port variance across dual STUN to classify as Symmetric NAT even when mapped IP matches local IP, got %s", rep.NATType)
+	}
+}
+
+func TestClassifier_IPv6NotStarvedByIPv4Timeout(t *testing.T) {
+	// Silent IPv4 socket that never responds (forces IPv4 STUN probe to block until ctx deadline).
+	silentV4, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to bind silent IPv4 UDP socket: %v", err)
+	}
+	defer silentV4.Close()
+
+	// Mock IPv6 STUN server on loopback.
+	v6Conn, err := net.ListenPacket("udp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	defer v6Conn.Close()
+
+	stopV6 := make(chan struct{})
+	defer close(stopV6)
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			select {
+			case <-stopV6:
+				return
+			default:
+			}
+			_ = v6Conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+			n, addr, rErr := v6Conn.ReadFrom(buf)
+			if rErr != nil {
+				continue
+			}
+			req := new(stun.Message)
+			req.Raw = make([]byte, n)
+			copy(req.Raw, buf[:n])
+			if req.Decode() != nil {
+				continue
+			}
+			udpAddr, ok := addr.(*net.UDPAddr)
+			if !ok {
+				continue
+			}
+			res := stun.MustBuild(
+				req,
+				stun.BindingSuccess,
+				&stun.XORMappedAddress{IP: udpAddr.IP, Port: udpAddr.Port},
+			)
+			_, _ = v6Conn.WriteTo(res.Raw, addr)
+		}
+	}()
+
+	// With a 1.5s context, sequential IPv4-first probing would time out before ever reaching IPv6.
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	c := NewClassifier([]string{silentV4.LocalAddr().String()}, []string{v6Conn.LocalAddr().String()})
+	rep, err := c.Classify(ctx)
+	if err != nil {
+		t.Fatalf("Classify failed: %v", err)
+	}
+	if !rep.IPv6Supported || rep.PublicIPv6 == "" {
+		t.Fatalf("expected IPv6 STUN to succeed concurrently while IPv4 stalls, got %+v", rep)
 	}
 }

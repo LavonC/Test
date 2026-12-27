@@ -1,4 +1,4 @@
-// language: Go, file: pkg/remoteshell/types.go, runtime: Go 1.22+, target: Windows/Linux/macOS
+// Package remoteshell provides allowlisted cross-platform remote shell execution.
 package remoteshell
 
 import (
@@ -14,6 +14,9 @@ const (
 	PrefixShellResp = "__SHELL_RESP__:"
 
 	MaxWireShellPayloadBytes = 60*1024 - 1 // Stay strictly below 60 KiB (< Pion's 64 KiB SCTP limit)
+	MaxShellRequestBytes     = 32 * 1024
+	MaxExecIDLen             = 128
+	MaxShellTimeoutMs        = 60000
 )
 
 // ShellType specifies which interpreter to invoke.
@@ -47,17 +50,41 @@ type ShellResponse struct {
 	Error      string `json:"error,omitempty"`
 }
 
+// ValidateRequest checks that a ShellRequest has a valid ExecID and non-empty Command.
+func ValidateRequest(req ShellRequest) error {
+	if strings.TrimSpace(req.ExecID) == "" {
+		return fmt.Errorf("shell request exec_id is required")
+	}
+	if len(req.ExecID) > MaxExecIDLen {
+		return fmt.Errorf("shell request exec_id exceeds %d bytes", MaxExecIDLen)
+	}
+	if strings.TrimSpace(req.Command) == "" {
+		return fmt.Errorf("shell request command is required")
+	}
+	return nil
+}
+
 // EncodeRequest serializes a ShellRequest into wire format.
 func EncodeRequest(req ShellRequest) ([]byte, error) {
+	if err := ValidateRequest(req); err != nil {
+		return nil, err
+	}
 	data, err := json.Marshal(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal shell request: %w", err)
 	}
-	return []byte(PrefixShellReq + string(data)), nil
+	wire := []byte(PrefixShellReq + string(data))
+	if len(wire) > MaxShellRequestBytes {
+		return nil, fmt.Errorf("shell request frame exceeds %d bytes", MaxShellRequestBytes)
+	}
+	return wire, nil
 }
 
 // DecodeRequest deserializes a ShellRequest from wire format.
 func DecodeRequest(data []byte) (ShellRequest, error) {
+	if len(data) > MaxShellRequestBytes {
+		return ShellRequest{}, fmt.Errorf("shell request frame exceeds %d bytes", MaxShellRequestBytes)
+	}
 	str := string(data)
 	if !strings.HasPrefix(str, PrefixShellReq) {
 		return ShellRequest{}, fmt.Errorf("invalid shell request prefix")
@@ -66,6 +93,9 @@ func DecodeRequest(data []byte) (ShellRequest, error) {
 	var req ShellRequest
 	if err := json.Unmarshal([]byte(payload), &req); err != nil {
 		return ShellRequest{}, fmt.Errorf("failed to unmarshal shell request: %w", err)
+	}
+	if err := ValidateRequest(req); err != nil {
+		return ShellRequest{}, err
 	}
 	return req, nil
 }
@@ -98,7 +128,7 @@ func EncodeResponse(resp ShellResponse) ([]byte, error) {
 	}
 
 	budget := 24 * 1024
-	for attempt := 0; attempt < 5; attempt++ {
+	for range 5 {
 		trimmed := resp
 		trimmed.Stdout = trimTo(trimmed.Stdout, budget)
 		trimmed.Stderr = trimTo(trimmed.Stderr, budget)

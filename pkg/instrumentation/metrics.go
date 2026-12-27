@@ -1,3 +1,4 @@
+// Package instrumentation tracks per-peer P2P path metrics and fleet NAT statistics.
 package instrumentation
 
 import (

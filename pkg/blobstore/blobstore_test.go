@@ -264,7 +264,7 @@ func TestBlobStore_ConcurrentAccess(t *testing.T) {
 	var wg sync.WaitGroup
 	count := 20
 
-	for i := 0; i < count; i++ {
+	for i := range count {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
@@ -365,15 +365,13 @@ func TestBlobStore_ConcurrentSameBlobPut(t *testing.T) {
 
 	var wg sync.WaitGroup
 	workers := 10
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range workers {
+		wg.Go(func() {
 			_, putErr := store.Put(cid, bytes.NewReader(data))
 			if putErr != nil {
 				t.Errorf("concurrent put failed: %v", putErr)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 
@@ -575,5 +573,289 @@ func TestBlobStore_ShardedLayoutAndLegacyFlatReload(t *testing.T) {
 	}
 	if reopened.Has(legacyCID) {
 		t.Fatalf("expected legacy flat blob to be deleted")
+	}
+}
+
+func TestBlobStore_SweepsOrphanedTempFilesOnStartup(t *testing.T) {
+	root := t.TempDir()
+	tmpDir := filepath.Join(root, "tmp")
+	if err := os.MkdirAll(tmpDir, 0755); err != nil {
+		t.Fatalf("MkdirAll tmp failed: %v", err)
+	}
+	orphan1 := filepath.Join(tmpDir, "upload-crash-12345")
+	if err := os.WriteFile(orphan1, []byte("partial crash data"), 0644); err != nil {
+		t.Fatalf("WriteFile orphan1 failed: %v", err)
+	}
+	orphanSub := filepath.Join(tmpDir, "nested-crash")
+	if err := os.MkdirAll(orphanSub, 0755); err != nil {
+		t.Fatalf("MkdirAll nested failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(orphanSub, "chunk"), []byte("stale"), 0644); err != nil {
+		t.Fatalf("WriteFile nested failed: %v", err)
+	}
+
+	store, err := NewDiskBlobStore(Config{
+		RootDir:    root,
+		QuotaBytes: 1024 * 1024,
+	})
+	if err != nil {
+		t.Fatalf("NewDiskBlobStore failed: %v", err)
+	}
+	defer store.Close()
+
+	entries, err := os.ReadDir(tmpDir)
+	if err != nil {
+		t.Fatalf("ReadDir tmpDir failed: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected NewDiskBlobStore to sweep all crash-orphaned temp entries, found %d", len(entries))
+	}
+}
+
+type blockingChunkReader struct {
+	data    []byte
+	offset  int
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (r *blockingChunkReader) Read(p []byte) (int, error) {
+	if r.offset == 0 && len(r.data) > 0 {
+		n := copy(p, r.data)
+		r.offset += n
+		return n, nil
+	}
+	r.once.Do(func() {
+		close(r.started)
+	})
+	<-r.release
+	return 0, io.EOF
+}
+
+func TestBlobStore_ConcurrentStagingBoundedByQuota(t *testing.T) {
+	root := t.TempDir()
+	const quota int64 = 1024
+	store, err := NewDiskBlobStore(Config{
+		RootDir:    root,
+		QuotaBytes: quota,
+	})
+	if err != nil {
+		t.Fatalf("NewDiskBlobStore failed: %v", err)
+	}
+	defer store.Close()
+
+	// Goroutine 1 stages 700 bytes and pauses mid-stream before committing
+	r1 := &blockingChunkReader{
+		data:    bytes.Repeat([]byte("A"), 700),
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	put1ErrCh := make(chan error, 1)
+	go func() {
+		_, err := store.Put("staged-blob-1", r1)
+		put1ErrCh <- err
+	}()
+
+	<-r1.started
+
+	// Concurrent Put of 600 bytes (700 + 600 = 1300 > 1024) must fail immediately due to reservedBytes
+	_, err2 := store.Put("staged-blob-2", bytes.NewReader(bytes.Repeat([]byte("B"), 600)))
+	if !errors.Is(err2, ErrQuotaExceeded) {
+		close(r1.release)
+		t.Fatalf("expected concurrent Put exceeding remaining reserved quota to fail with ErrQuotaExceeded, got: %v", err2)
+	}
+
+	// Verify tmp/ never holds more than quota
+	var tmpBytes int64
+	entries, _ := os.ReadDir(filepath.Join(root, "tmp"))
+	for _, e := range entries {
+		if info, err := e.Info(); err == nil {
+			tmpBytes += info.Size()
+		}
+	}
+	if tmpBytes > quota {
+		close(r1.release)
+		t.Fatalf("tmp/ staged bytes %d exceeded quota %d", tmpBytes, quota)
+	}
+
+	// Release Put 1 so it commits cleanly
+	close(r1.release)
+	if err1 := <-put1ErrCh; err1 != nil {
+		t.Fatalf("first Put failed: %v", err1)
+	}
+
+	store.mu.RLock()
+	reservedAfter := store.reservedBytes
+	store.mu.RUnlock()
+	if reservedAfter != 0 {
+		t.Fatalf("expected reservedBytes == 0 after Put completion, got %d", reservedAfter)
+	}
+
+	// Now 324 bytes remain; a 300-byte Put must succeed
+	if _, err := store.Put("staged-blob-3", bytes.NewReader(bytes.Repeat([]byte("C"), 300))); err != nil {
+		t.Fatalf("expected 300-byte Put within remaining quota to succeed, got: %v", err)
+	}
+}
+
+func TestBlobStore_CaseCollisionAndPersistedChecksum(t *testing.T) {
+	root := t.TempDir()
+	store, err := NewDiskBlobStore(Config{
+		RootDir:    root,
+		QuotaBytes: 1024 * 1024,
+	})
+	if err != nil {
+		t.Fatalf("NewDiskBlobStore failed: %v", err)
+	}
+
+	// Mixed-case non-64-char IDs must be rejected so NTFS/APFS cannot collide.
+	if _, err := store.Put("CustomID", bytes.NewReader([]byte("mixed"))); !errors.Is(err, ErrInvalidID) {
+		t.Fatalf("expected ErrInvalidID for mixed-case non-64-char ID, got: %v", err)
+	}
+	if _, err := store.Put("customid", bytes.NewReader([]byte("original-payload"))); err != nil {
+		t.Fatalf("expected lowercase customid Put to succeed, got: %v", err)
+	}
+	if _, err := store.Put("CustomID", bytes.NewReader([]byte("overwrite"))); !errors.Is(err, ErrInvalidID) {
+		t.Fatalf("expected ErrInvalidID for colliding mixed-case ID, got: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	// Corrupt the non-64-char blob on disk before reopening.
+	blobPath := filepath.Join(root, "data", "cu", "st", "customid")
+	if err := os.WriteFile(blobPath, []byte("corrupted-after-restart"), 0644); err != nil {
+		t.Fatalf("failed to corrupt blob on disk: %v", err)
+	}
+
+	reopened, err := NewDiskBlobStore(Config{
+		RootDir:    root,
+		QuotaBytes: 1024 * 1024,
+	})
+	if err != nil {
+		t.Fatalf("reopen failed: %v", err)
+	}
+	defer reopened.Close()
+
+	valid, err := reopened.Verify("customid")
+	if err != nil {
+		t.Fatalf("Verify returned unexpected error: %v", err)
+	}
+	if valid {
+		t.Fatalf("expected Verify to detect bit-rot on non-64-char blob via persisted checksums.json")
+	}
+}
+
+func TestBlobStore_VerifyLockFree(t *testing.T) {
+	root := t.TempDir()
+	store, err := NewDiskBlobStore(Config{
+		RootDir:    root,
+		QuotaBytes: 10 * 1024 * 1024,
+	})
+	if err != nil {
+		t.Fatalf("NewDiskBlobStore failed: %v", err)
+	}
+	defer store.Close()
+
+	data := bytes.Repeat([]byte("lock-free-verify-"), 4096)
+	h := sha256.Sum256(data)
+	cid := hex.EncodeToString(h[:])
+	if _, err := store.Put(cid, bytes.NewReader(data)); err != nil {
+		t.Fatalf("Put failed: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range 20 {
+				ok, err := store.Verify(cid)
+				if err != nil || !ok {
+					t.Errorf("concurrent Verify failed: ok=%v err=%v", ok, err)
+				}
+			}
+		})
+	}
+	for range 20 {
+		_ = store.Usage()
+		if _, err := store.Put("other-small-id", bytes.NewReader([]byte("x"))); err != nil {
+			t.Fatalf("concurrent Put failed: %v", err)
+		}
+		_ = store.Delete("other-small-id")
+	}
+	wg.Wait()
+}
+
+func TestBlobStore_NormalizeIDAndScrubConcurrentDelete(t *testing.T) {
+	upperHash := strings.Repeat("AB", 32)
+	got, err := NormalizeID(upperHash)
+	if err != nil || got != strings.ToLower(upperHash) {
+		t.Fatalf("expected uppercase SHA-256 normalized to lowercase, got %q err=%v", got, err)
+	}
+	if _, err := NormalizeID("MixedCaseID"); !errors.Is(err, ErrInvalidID) {
+		t.Fatalf("expected ErrInvalidID for mixed-case non-hash ID, got %v", err)
+	}
+
+	store, err := NewDiskBlobStore(Config{RootDir: t.TempDir(), QuotaBytes: 1024 * 1024})
+	if err != nil {
+		t.Fatalf("NewDiskBlobStore failed: %v", err)
+	}
+	defer store.Close()
+
+	// Seed a blob, verify concurrent Scrub + Delete does not falsely report deleted blobs as corrupt.
+	for i := range 20 {
+		id := "scrub-race-" + string(rune('a'+i))
+		if _, err := store.Put(id, bytes.NewReader([]byte("data"))); err != nil {
+			t.Fatalf("Put failed: %v", err)
+		}
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for i := range 20 {
+			_ = store.Delete("scrub-race-" + string(rune('a'+i)))
+		}
+	})
+	corrupt, err := store.Scrub()
+	wg.Wait()
+	if err != nil {
+		t.Fatalf("Scrub failed: %v", err)
+	}
+	if len(corrupt) != 0 {
+		t.Fatalf("expected concurrently deleted blobs not to be flagged corrupt, got %v", corrupt)
+	}
+}
+
+func TestBlobStore_PutRollbackOnChecksumPersistFailure(t *testing.T) {
+	rootDir := t.TempDir()
+	store, err := NewDiskBlobStore(Config{RootDir: rootDir, QuotaBytes: 1024 * 1024})
+	if err != nil {
+		t.Fatalf("NewDiskBlobStore failed: %v", err)
+	}
+	defer store.Close()
+
+	// Create a directory at checksums.json so os.Rename in saveChecksumsLocked fails deterministically.
+	if err := os.Mkdir(store.checksumsPath(), 0755); err != nil {
+		t.Fatalf("failed to create blocking checksums directory: %v", err)
+	}
+
+	const id = "rollback-blob-1"
+	payload := []byte("should roll back cleanly")
+	if _, err := store.Put(id, bytes.NewReader(payload)); err == nil || !strings.Contains(err.Error(), "failed to persist checksums") {
+		t.Fatalf("expected checksum persist failure from Put, got: %v", err)
+	}
+
+	if store.Has(id) {
+		t.Fatal("expected failed Put blob not to remain indexed")
+	}
+	if usage := store.Usage(); usage.UsedBytes != 0 || usage.BlobCount != 0 {
+		t.Fatalf("expected zero usage and blob count after rollback, got: %+v", usage)
+	}
+	if _, err := os.Stat(store.shardedBlobPath(id)); !os.IsNotExist(err) {
+		t.Fatalf("expected committed blob file to be removed on rollback, stat err=%v", err)
+	}
+	store.mu.RLock()
+	_, inChecksums := store.checksums[id]
+	store.mu.RUnlock()
+	if inChecksums {
+		t.Fatal("expected checksum entry to be removed on rollback")
 	}
 }

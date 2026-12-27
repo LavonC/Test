@@ -75,6 +75,10 @@ func NewSessionEngine(cfg ModelConfig, initialCkpt Checkpoint) *SessionEngine {
 
 // ExecuteInference runs a forward evaluation over preprocessed input tensors.
 func (e *SessionEngine) ExecuteInference(ctx context.Context, inputs map[string][]float32) (map[string][]float32, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -127,9 +131,10 @@ func (e *SessionEngine) RunTrainingLoop(
 ) (TrainingResult, error) {
 	e.mu.Lock()
 	result := TrainingResult{
-		TotalSteps: e.currentStep,
-		FinalLoss:  e.currentLoss,
-		Simulated:  true,
+		TotalSteps:   e.currentStep,
+		CurrentEpoch: e.currentEpoch,
+		FinalLoss:    e.currentLoss,
+		Simulated:    true,
 	}
 	e.mu.Unlock()
 
@@ -143,11 +148,15 @@ func (e *SessionEngine) RunTrainingLoop(
 		case <-ctx.Done():
 			e.mu.Lock()
 			result.TotalSteps = e.currentStep
+			result.CurrentEpoch = e.currentEpoch
 			result.FinalLoss = e.currentLoss
 			e.mu.Unlock()
 			result.Preempted = true
 			result.PreemptReason = "context canceled: " + ctx.Err().Error()
-			hash, _ := e.flushCheckpoint(checkpointSavePath)
+			hash, flushErr := e.flushCheckpoint(checkpointSavePath)
+			if flushErr != nil {
+				return result, fmt.Errorf("%w (checkpoint flush failed: %v)", ctx.Err(), flushErr)
+			}
 			result.CheckpointPath = checkpointSavePath
 			result.CheckpointHash = hash
 			return result, ctx.Err()
@@ -155,6 +164,7 @@ func (e *SessionEngine) RunTrainingLoop(
 		case reason := <-e.preemptChan:
 			e.mu.Lock()
 			result.TotalSteps = e.currentStep
+			result.CurrentEpoch = e.currentEpoch
 			result.FinalLoss = e.currentLoss
 			e.mu.Unlock()
 			result.Preempted = true
@@ -170,7 +180,7 @@ func (e *SessionEngine) RunTrainingLoop(
 		default:
 		}
 
-		// Perform simulated or real backward pass & SGD weight update
+		// Perform simulated backward pass & SGD weight update
 		e.mu.Lock()
 		e.currentStep++
 		decay := 0.999
@@ -185,11 +195,21 @@ func (e *SessionEngine) RunTrainingLoop(
 			}
 			e.checkpoint.Weights[k] = weights
 		}
+		if batch%checkpointEvery == 0 {
+			e.currentEpoch++
+		}
 		e.mu.Unlock()
 
 		// Save periodic checkpoint every N batches
 		if batch%checkpointEvery == 0 {
-			_, _ = e.flushCheckpoint(checkpointSavePath)
+			if _, err := e.flushCheckpoint(checkpointSavePath); err != nil {
+				e.mu.Lock()
+				result.TotalSteps = e.currentStep
+				result.CurrentEpoch = e.currentEpoch
+				result.FinalLoss = e.currentLoss
+				e.mu.Unlock()
+				return result, fmt.Errorf("failed to flush periodic checkpoint: %w", err)
+			}
 		}
 
 		// Brief yield to avoid starving other goroutines
@@ -198,12 +218,14 @@ func (e *SessionEngine) RunTrainingLoop(
 
 	// Final completed flush
 	hash, err := e.flushCheckpoint(checkpointSavePath)
-	if err != nil {
-		return result, err
-	}
 	e.mu.Lock()
 	result.TotalSteps = e.currentStep
+	result.CurrentEpoch = e.currentEpoch
 	result.FinalLoss = e.currentLoss
+	if err != nil {
+		e.mu.Unlock()
+		return result, err
+	}
 	result.CheckpointPath = checkpointSavePath
 	result.CheckpointHash = hash
 	result.UpdatedWeights = cloneWeights(e.checkpoint.Weights)

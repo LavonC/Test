@@ -48,15 +48,16 @@ var _ Substrate = (*StubNode)(nil)
 // StubNode provides an in-memory stub implementation of Objective 1 for Month 1
 // integration by owners of Objectives 2 (Repair), 3 (Chunking), 4 (Encryption), and 5 (Scheduler).
 type StubNode struct {
-	mu         sync.RWMutex
-	NodeID     string
-	Storage    map[string][]byte
-	QuotaBytes int64
-	UsedBytes  int64
-	Peers      map[string]*StubNode
-	StreamMsgs map[string][][]byte
-	NATInfo    *nat.NATReport
-	Metrics    map[string]instrumentation.PathMetrics
+	mu          sync.RWMutex
+	NodeID      string
+	Storage     map[string][]byte
+	QuotaBytes  int64
+	UsedBytes   int64
+	Peers       map[string]*StubNode
+	StreamMsgs  map[string][][]byte
+	NATInfo     *nat.NATReport
+	Metrics     map[string]instrumentation.PathMetrics
+	ExecHandler func(context.Context, remoteshell.ShellRequest) remoteshell.ShellResponse
 }
 
 // NewStubNode creates an in-memory mock node for rapid testing.
@@ -108,9 +109,11 @@ func (s *StubNode) ConnectStub(peer *StubNode) {
 }
 
 func (s *StubNode) PutBlob(id string, r io.Reader) (int64, error) {
-	if err := blobstore.ValidateID(id); err != nil {
+	normID, err := blobstore.NormalizeID(id)
+	if err != nil {
 		return 0, err
 	}
+	id = normID
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -119,21 +122,22 @@ func (s *StubNode) PutBlob(id string, r io.Reader) (int64, error) {
 		return int64(len(existing)), nil
 	}
 
-	data, err := io.ReadAll(r)
+	remaining := max(s.QuotaBytes-s.UsedBytes, 0)
+	data, err := io.ReadAll(io.LimitReader(r, remaining+1))
 	if err != nil {
 		return 0, err
 	}
 
 	size := int64(len(data))
-	if s.UsedBytes+size > s.QuotaBytes {
+	if size > remaining {
 		return 0, blobstore.ErrQuotaExceeded
 	}
 
-	// Verify SHA256 if ID is a 64-char hex hash (case-insensitive)
+	// Verify SHA256 if ID is a 64-char hex hash
 	if len(id) == 64 && blobstore.IsHex(id) {
 		h := sha256.Sum256(data)
 		calc := hex.EncodeToString(h[:])
-		if calc != strings.ToLower(id) {
+		if calc != id {
 			return 0, blobstore.ErrChecksumMismatch
 		}
 	}
@@ -144,13 +148,14 @@ func (s *StubNode) PutBlob(id string, r io.Reader) (int64, error) {
 }
 
 func (s *StubNode) GetBlob(id string) (io.ReadCloser, error) {
-	if err := blobstore.ValidateID(id); err != nil {
+	normID, err := blobstore.NormalizeID(id)
+	if err != nil {
 		return nil, err
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	data, ok := s.Storage[id]
+	data, ok := s.Storage[normID]
 	if !ok {
 		return nil, blobstore.ErrBlobNotFound
 	}
@@ -158,46 +163,49 @@ func (s *StubNode) GetBlob(id string) (io.ReadCloser, error) {
 }
 
 func (s *StubNode) HasBlob(id string) bool {
-	if err := blobstore.ValidateID(id); err != nil {
+	normID, err := blobstore.NormalizeID(id)
+	if err != nil {
 		return false
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	_, ok := s.Storage[id]
+	_, ok := s.Storage[normID]
 	return ok
 }
 
 func (s *StubNode) DeleteBlob(id string) error {
-	if err := blobstore.ValidateID(id); err != nil {
+	normID, err := blobstore.NormalizeID(id)
+	if err != nil {
 		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	data, ok := s.Storage[id]
+	data, ok := s.Storage[normID]
 	if !ok {
 		return blobstore.ErrBlobNotFound
 	}
 
 	s.UsedBytes -= int64(len(data))
-	delete(s.Storage, id)
+	delete(s.Storage, normID)
 	return nil
 }
 
 func (s *StubNode) StatBlob(id string) (blobstore.BlobInfo, error) {
-	if err := blobstore.ValidateID(id); err != nil {
+	normID, err := blobstore.NormalizeID(id)
+	if err != nil {
 		return blobstore.BlobInfo{}, err
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	data, ok := s.Storage[id]
+	data, ok := s.Storage[normID]
 	if !ok {
 		return blobstore.BlobInfo{}, blobstore.ErrBlobNotFound
 	}
 	h := sha256.Sum256(data)
 	return blobstore.BlobInfo{
-		ID:      id,
+		ID:      normID,
 		Size:    int64(len(data)),
 		ModTime: time.Now(),
 		SHA256:  hex.EncodeToString(h[:]),
@@ -222,20 +230,21 @@ func (s *StubNode) ListBlobs() ([]blobstore.BlobInfo, error) {
 }
 
 func (s *StubNode) VerifyBlob(id string) (bool, error) {
-	if err := blobstore.ValidateID(id); err != nil {
+	normID, err := blobstore.NormalizeID(id)
+	if err != nil {
 		return false, err
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	data, ok := s.Storage[id]
+	data, ok := s.Storage[normID]
 	if !ok {
 		return false, blobstore.ErrBlobNotFound
 	}
-	if len(id) == 64 && blobstore.IsHex(id) {
+	if len(normID) == 64 && blobstore.IsHex(normID) {
 		h := sha256.Sum256(data)
 		calc := hex.EncodeToString(h[:])
-		return calc == strings.ToLower(id), nil
+		return calc == normID, nil
 	}
 	return true, nil
 }
@@ -270,19 +279,23 @@ func (s *StubNode) StorageUsage() blobstore.StorageUsage {
 }
 
 func (s *StubNode) TransferChunk(ctx context.Context, peerID string, chunkID string) error {
+	normID, err := blobstore.NormalizeID(chunkID)
+	if err != nil {
+		return err
+	}
 	s.mu.RLock()
 	peer, ok := s.Peers[peerID]
-	data, hasData := s.Storage[chunkID]
+	data, hasData := s.Storage[normID]
 	s.mu.RUnlock()
 
 	if !ok {
 		return fmt.Errorf("peer %s not connected", peerID)
 	}
 	if !hasData {
-		return fmt.Errorf("chunk %s not found", chunkID)
+		return fmt.Errorf("chunk %s not found", normID)
 	}
 
-	_, err := peer.PutBlob(chunkID, bytes.NewReader(data))
+	_, err = peer.PutBlob(normID, bytes.NewReader(data))
 	return err
 }
 
@@ -328,6 +341,8 @@ func (s *StubNode) GetPathMetrics(peerID string) (instrumentation.PathMetrics, b
 }
 
 func (s *StubNode) FleetStats() instrumentation.FleetNATStats {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return instrumentation.FleetNATStats{
 		TotalNodes:          len(s.Peers) + 1,
 		DirectConnections:   len(s.Peers),
@@ -352,17 +367,19 @@ func (s *StubNode) GetConnectedPeers() []string {
 func (s *StubNode) GetFleetNodes(ctx context.Context) ([]string, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	nodes := make([]string, 0, len(s.Peers)+1)
-	nodes = append(nodes, s.NodeID)
+	nodes := make([]string, 0, len(s.Peers))
 	for p := range s.Peers {
-		nodes = append(nodes, p)
+		if p != s.NodeID {
+			nodes = append(nodes, p)
+		}
 	}
 	return nodes, nil
 }
 
 func (s *StubNode) ExecuteRemoteCommand(ctx context.Context, peerID string, req remoteshell.ShellRequest) (remoteshell.ShellResponse, error) {
 	s.mu.RLock()
-	target, ok := s.Peers[peerID]
+	_, ok := s.Peers[peerID]
+	handler := s.ExecHandler
 	s.mu.RUnlock()
 
 	if !ok {
@@ -373,10 +390,14 @@ func (s *StubNode) ExecuteRemoteCommand(ctx context.Context, peerID string, req 
 		}, fmt.Errorf("peer %s not connected", peerID)
 	}
 
-	_ = target
-	exec := remoteshell.NewSystemExecutor()
-	resp := exec.Execute(ctx, req)
-	return resp, nil
+	if handler != nil {
+		return handler(ctx, req), nil
+	}
+	return remoteshell.ShellResponse{
+		ExecID:   req.ExecID,
+		ExitCode: 0,
+		Stdout:   "mock:" + req.Command,
+	}, nil
 }
 
 func (s *StubNode) ExecuteRemoteCommandAll(ctx context.Context, req remoteshell.ShellRequest) map[string]remoteshell.ShellResponse {

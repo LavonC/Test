@@ -5,17 +5,24 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/unicompute/obj1/pkg/blobstore"
 	"github.com/unicompute/obj1/pkg/codeexec"
+	"github.com/unicompute/obj1/pkg/protocol"
 	"github.com/unicompute/obj1/pkg/remoteshell"
 	"github.com/unicompute/obj1/pkg/signaling"
 	"github.com/unicompute/obj1/pkg/transport"
@@ -173,11 +180,13 @@ func TestNode_EndToEndChunkExchange(t *testing.T) {
 
 	// 2. Initialize Node 1 and Node 2
 	n1, err := NewNode(NodeConfig{
-		NodeID:       "peer-node-1",
-		PoolID:       "academic-pool-01",
-		StorageDir:   storeDir1,
-		StorageQuota: 50 * 1024 * 1024,
-		SignalingURL: sigURL,
+		NodeID:                 "peer-node-1",
+		PoolID:                 "academic-pool-01",
+		StorageDir:             storeDir1,
+		StorageQuota:           50 * 1024 * 1024,
+		SignalingURL:           sigURL,
+		AllowUnsolicitedChunks: true,
+		AllowPublicBlobFetch:   true,
 	})
 	if err != nil {
 		t.Fatalf("failed to create node 1: %v", err)
@@ -185,11 +194,13 @@ func TestNode_EndToEndChunkExchange(t *testing.T) {
 	defer n1.Close()
 
 	n2, err := NewNode(NodeConfig{
-		NodeID:       "peer-node-2",
-		PoolID:       "academic-pool-01",
-		StorageDir:   storeDir2,
-		StorageQuota: 50 * 1024 * 1024,
-		SignalingURL: sigURL,
+		NodeID:                 "peer-node-2",
+		PoolID:                 "academic-pool-01",
+		StorageDir:             storeDir2,
+		StorageQuota:           50 * 1024 * 1024,
+		SignalingURL:           sigURL,
+		AllowUnsolicitedChunks: true,
+		AllowPublicBlobFetch:   true,
 	})
 	if err != nil {
 		t.Fatalf("failed to create node 2: %v", err)
@@ -354,11 +365,13 @@ func TestNode_InvariantCP1_CoordinatorFailureResilience(t *testing.T) {
 	sigURL := hub.URL()
 
 	n1, err := NewNode(NodeConfig{
-		NodeID:       "node-cp1-A",
-		PoolID:       "pool-alpha",
-		StorageDir:   storeDir1,
-		StorageQuota: 50 * 1024 * 1024,
-		SignalingURL: sigURL,
+		NodeID:                 "node-cp1-A",
+		PoolID:                 "pool-alpha",
+		StorageDir:             storeDir1,
+		StorageQuota:           50 * 1024 * 1024,
+		SignalingURL:           sigURL,
+		AllowUnsolicitedChunks: true,
+		AllowPublicBlobFetch:   true,
 	})
 	if err != nil {
 		t.Fatalf("failed to create node 1: %v", err)
@@ -366,11 +379,13 @@ func TestNode_InvariantCP1_CoordinatorFailureResilience(t *testing.T) {
 	defer n1.Close()
 
 	n2, err := NewNode(NodeConfig{
-		NodeID:       "node-cp1-B",
-		PoolID:       "pool-alpha",
-		StorageDir:   storeDir2,
-		StorageQuota: 50 * 1024 * 1024,
-		SignalingURL: sigURL,
+		NodeID:                 "node-cp1-B",
+		PoolID:                 "pool-alpha",
+		StorageDir:             storeDir2,
+		StorageQuota:           50 * 1024 * 1024,
+		SignalingURL:           sigURL,
+		AllowUnsolicitedChunks: true,
+		AllowPublicBlobFetch:   true,
 	})
 	if err != nil {
 		t.Fatalf("failed to create node 2: %v", err)
@@ -728,10 +743,10 @@ func TestNode_ConnectPeer_SingleOnPeerConnectedCallback(t *testing.T) {
 	}
 	defer n2.Close()
 
-	var n1ConnectedCount int32
+	var n1ConnectedCount atomic.Int32
 	n1.SetOnPeerConnected(func(peerID string) {
 		if peerID == "single-cb-node-2" {
-			atomic.AddInt32(&n1ConnectedCount, 1)
+			n1ConnectedCount.Add(1)
 		}
 	})
 
@@ -755,7 +770,7 @@ func TestNode_ConnectPeer_SingleOnPeerConnectedCallback(t *testing.T) {
 
 	time.Sleep(300 * time.Millisecond)
 
-	count := atomic.LoadInt32(&n1ConnectedCount)
+	count := n1ConnectedCount.Load()
 	if count != 1 {
 		t.Fatalf("expected SetOnPeerConnected to fire exactly 1 time, got %d", count)
 	}
@@ -996,9 +1011,9 @@ func TestNode_FailedConnectPeerDoesNotFireOnPeerConnected(t *testing.T) {
 	}
 	defer n.Close()
 
-	var fired int32
+	var fired atomic.Int32
 	n.SetOnPeerConnected(func(peerID string) {
-		atomic.AddInt32(&fired, 1)
+		fired.Add(1)
 	})
 
 	if err := n.Start(context.Background()); err != nil {
@@ -1013,7 +1028,7 @@ func TestNode_FailedConnectPeerDoesNotFireOnPeerConnected(t *testing.T) {
 		t.Fatalf("expected ConnectPeer to nonexistent peer to fail")
 	}
 
-	if got := atomic.LoadInt32(&fired); got != 0 {
+	if got := fired.Load(); got != 0 {
 		t.Fatalf("expected onPeerConnected NOT to fire on failed ConnectPeer, got %d", got)
 	}
 }
@@ -1038,14 +1053,14 @@ func TestNode_UnsolicitedChunkGuards(t *testing.T) {
 	}
 	defer nSender.Close()
 
-	// Receiver 1: DisableUnsolicitedChunks = true
+	// Receiver 1: fail-closed default (AllowUnsolicitedChunks = false)
 	nBlocked, err := NewNode(NodeConfig{
-		NodeID:                   "unsol-blocked",
-		PoolID:                   "pool-u",
-		StorageDir:               filepath.Join(tmpDir, "blocked"),
-		StorageQuota:             10 * 1024 * 1024,
-		SignalingURL:             hub.URL(),
-		DisableUnsolicitedChunks: true,
+		NodeID:                 "unsol-blocked",
+		PoolID:                 "pool-u",
+		StorageDir:             filepath.Join(tmpDir, "blocked"),
+		StorageQuota:           10 * 1024 * 1024,
+		SignalingURL:           hub.URL(),
+		AllowUnsolicitedChunks: false,
 	})
 	if err != nil {
 		t.Fatalf("NewNode blocked failed: %v", err)
@@ -1059,6 +1074,7 @@ func TestNode_UnsolicitedChunkGuards(t *testing.T) {
 		StorageDir:                      filepath.Join(tmpDir, "capped"),
 		StorageQuota:                    10 * 1024 * 1024,
 		SignalingURL:                    hub.URL(),
+		AllowUnsolicitedChunks:          true,
 		MaxUnsolicitedChunkBytesPerPeer: 100,
 	})
 	if err != nil {
@@ -1208,11 +1224,12 @@ func TestNode_ChunkAckFailurePropagation(t *testing.T) {
 
 	// Receiver has tiny 10-byte quota so Put fails with ErrQuotaExceeded
 	nRecv, err := NewNode(NodeConfig{
-		NodeID:       "ack-fail-recv",
-		PoolID:       "pool-ack",
-		StorageDir:   filepath.Join(tmpDir, "recv"),
-		StorageQuota: 10,
-		SignalingURL: hub.URL(),
+		NodeID:                 "ack-fail-recv",
+		PoolID:                 "pool-ack",
+		StorageDir:             filepath.Join(tmpDir, "recv"),
+		StorageQuota:           10,
+		SignalingURL:           hub.URL(),
+		AllowUnsolicitedChunks: true,
 	})
 	if err != nil {
 		t.Fatalf("NewNode recv failed: %v", err)
@@ -1366,6 +1383,19 @@ func TestStubNode_PutBlobAlignment(t *testing.T) {
 	}
 	if stub.StorageUsage().UsedBytes != usedBefore {
 		t.Fatalf("duplicate PutBlob double-counted UsedBytes: before=%d after=%d", usedBefore, stub.StorageUsage().UsedBytes)
+	}
+
+	// TransferChunk normalizes uppercase 64-char SHA-256 ID and rejects invalid IDs
+	peer := NewStubNode("stub-align-peer", 1024)
+	stub.ConnectStub(peer)
+	if err := stub.TransferChunk(context.Background(), "stub-align-peer", upperCID); err != nil {
+		t.Fatalf("TransferChunk uppercase SHA-256 failed: %v", err)
+	}
+	if !peer.HasBlob(upperCID) {
+		t.Fatalf("expected peer to have transferred uppercase SHA-256 blob %s", upperCID)
+	}
+	if err := stub.TransferChunk(context.Background(), "stub-align-peer", "../escape"); !errors.Is(err, blobstore.ErrInvalidID) {
+		t.Fatalf("TransferChunk invalid ID expected ErrInvalidID, got %v", err)
 	}
 }
 
@@ -1600,4 +1630,607 @@ func TestNode_CloseCancelsInFlightJobs(t *testing.T) {
 	}
 }
 
+func TestNode_DropsCrossPeerShellResponseSpoofing(t *testing.T) {
+	tmpDir := t.TempDir()
+	n, err := NewNode(NodeConfig{
+		NodeID:       "shell-spoof-checker",
+		PoolID:       "pool-sec",
+		StorageDir:   tmpDir,
+		StorageQuota: 10 * 1024 * 1024,
+	})
+	if err != nil {
+		t.Fatalf("NewNode failed: %v", err)
+	}
+	defer n.Close()
 
+	const execID = "exec-bound-1"
+	respCh := make(chan remoteshell.ShellResponse, 1)
+	n.pendingExecsMu.Lock()
+	n.pendingExecs[execID] = pendingShellResult{
+		peerID: "peer-legit",
+		ch:     respCh,
+	}
+	n.pendingExecsMu.Unlock()
+
+	spoofedWire, err := remoteshell.EncodeResponse(remoteshell.ShellResponse{
+		ExecID:   execID,
+		ExitCode: 0,
+		Stdout:   "spoofed output",
+	})
+	if err != nil {
+		t.Fatalf("EncodeResponse failed: %v", err)
+	}
+
+	if !n.handleInternalStreamMessage("peer-evil", spoofedWire) {
+		t.Fatalf("expected shell response frame to be handled")
+	}
+
+	select {
+	case got := <-respCh:
+		t.Fatalf("security violation: accepted spoofed ShellResponse from peer-evil: %+v", got)
+	default:
+	}
+
+	// Pending entry must remain intact for peer-legit
+	n.pendingExecsMu.Lock()
+	_, stillPending := n.pendingExecs[execID]
+	n.pendingExecsMu.Unlock()
+	if !stillPending {
+		t.Fatalf("expected pendingExecs[%q] to remain intact after cross-peer spoof attempt", execID)
+	}
+
+	legitWire, err := remoteshell.EncodeResponse(remoteshell.ShellResponse{
+		ExecID:   execID,
+		ExitCode: 0,
+		Stdout:   "legit output",
+	})
+	if err != nil {
+		t.Fatalf("EncodeResponse legit failed: %v", err)
+	}
+	if !n.handleInternalStreamMessage("peer-legit", legitWire) {
+		t.Fatalf("expected legit shell response frame to be handled")
+	}
+
+	select {
+	case got := <-respCh:
+		if got.Stdout != "legit output" {
+			t.Fatalf("expected legit output, got %q", got.Stdout)
+		}
+	default:
+		t.Fatalf("expected legit ShellResponse to be delivered")
+	}
+}
+
+func TestNode_TURNCredentialRefreshUpdatesTransport(t *testing.T) {
+	hub, err := signaling.NewHubWithConfig(signaling.HubConfig{
+		ListenAddr:     "127.0.0.1:0",
+		TURNURL:        "turn:198.51.100.30:3478",
+		TURNSecret:     "node-turn-refresh-secret",
+		TURNTTLSeconds: 2,
+	})
+	if err != nil {
+		t.Fatalf("NewHubWithConfig failed: %v", err)
+	}
+	defer hub.Close()
+
+	n, err := NewNode(NodeConfig{
+		NodeID:       "turn-refresh-node-1",
+		PoolID:       "pool-turn",
+		StorageDir:   t.TempDir(),
+		StorageQuota: 10 * 1024 * 1024,
+		SignalingURL: hub.URL(),
+	})
+	if err != nil {
+		t.Fatalf("NewNode failed: %v", err)
+	}
+	defer n.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := n.Start(ctx); err != nil {
+		t.Fatalf("Node.Start failed: %v", err)
+	}
+
+	var initUser string
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		turns := n.signaling.TURNServers()
+		if len(turns) == 1 {
+			initUser = turns[0].Username
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if initUser == "" {
+		t.Fatalf("timed out waiting for initial coordinator TURN credentials")
+	}
+
+	// Wait for ~75% of 2s (= 1.5s) automatic refresh to update transport.Manager dynamicTURNServers
+	var refreshedUser string
+	refreshDeadline := time.Now().Add(3500 * time.Millisecond)
+	for time.Now().Before(refreshDeadline) {
+		dyn := n.transport.DynamicTURNServers()
+		if len(dyn) == 1 && dyn[0].Username != "" && dyn[0].Username != initUser {
+			refreshedUser = dyn[0].Username
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if refreshedUser == "" {
+		t.Fatalf("expected transport.Manager.DynamicTURNServers() to update after TURN credential refresh (initial=%q, current=%+v)", initUser, n.transport.DynamicTURNServers())
+	}
+}
+
+func TestNode_ReconnectSignalingWithTURN_NoDeadlock(t *testing.T) {
+	hub, err := signaling.NewHubWithConfig(signaling.HubConfig{
+		ListenAddr:     "127.0.0.1:0",
+		TURNURL:        "turn:198.51.100.31:3478",
+		TURNSecret:     "reconnect-turn-secret",
+		TURNTTLSeconds: 60,
+	})
+	if err != nil {
+		t.Fatalf("NewHubWithConfig failed: %v", err)
+	}
+	defer hub.Close()
+
+	n, err := NewNode(NodeConfig{
+		NodeID:       "reconnect-turn-node",
+		PoolID:       "pool-turn",
+		StorageDir:   t.TempDir(),
+		StorageQuota: 10 * 1024 * 1024,
+	})
+	if err != nil {
+		t.Fatalf("NewNode failed: %v", err)
+	}
+	defer n.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := n.Start(ctx); err != nil {
+		t.Fatalf("Node.Start failed: %v", err)
+	}
+	if err := n.ReconnectSignaling(ctx, hub.URL()); err != nil {
+		t.Fatalf("Node.ReconnectSignaling with TURN hub failed: %v", err)
+	}
+	if got := n.transport.DynamicTURNServers(); len(got) != 1 || got[0].URL != "turn:198.51.100.31:3478" {
+		t.Fatalf("expected ReconnectSignaling to populate DynamicTURNServers immediately, got %+v", got)
+	}
+}
+
+type blockingCodeExecutor struct {
+	started atomic.Int32
+	release chan struct{}
+}
+
+func (e *blockingCodeExecutor) Execute(ctx context.Context, req codeexec.Request) codeexec.Response {
+	e.started.Add(1)
+	select {
+	case <-e.release:
+	case <-ctx.Done():
+	}
+	return codeexec.Response{JobID: req.JobID, Language: req.Language, ExitCode: 0}
+}
+
+func TestNode_IncomingJobSlotsBounded(t *testing.T) {
+	n, err := NewNode(NodeConfig{
+		NodeID:            "bounded-worker",
+		PoolID:            "pool-bounded",
+		StorageDir:        t.TempDir(),
+		StorageQuota:      10 * 1024 * 1024,
+		EnableRemoteShell: true,
+		ShellAllowlist:    []string{"allowed-peer"},
+	})
+	if err != nil {
+		t.Fatalf("NewNode failed: %v", err)
+	}
+	defer n.Close()
+
+	if cap(n.incomingJobSlots) != maxIncomingJobSlots {
+		t.Fatalf("expected incomingJobSlots cap %d, got %d", maxIncomingJobSlots, cap(n.incomingJobSlots))
+	}
+
+	exec := &blockingCodeExecutor{release: make(chan struct{})}
+	n.SetCodeExecutor(exec, "allowed-peer")
+
+	// Denied peer must not consume a job slot.
+	deniedCode, err := codeexec.EncodeRequest(codeexec.Request{
+		JobID: "denied-code", Language: "python", Source: "print(1)",
+	})
+	if err != nil {
+		t.Fatalf("EncodeRequest failed: %v", err)
+	}
+	n.handleCodeStreamMessage("untrusted-peer", deniedCode)
+	if len(n.incomingJobSlots) != 0 {
+		t.Fatalf("expected denied code request not to consume a slot, got %d", len(n.incomingJobSlots))
+	}
+	deniedShell, err := remoteshell.EncodeRequest(remoteshell.ShellRequest{
+		ExecID: "denied-shell", Command: "echo nope",
+	})
+	if err != nil {
+		t.Fatalf("EncodeRequest shell failed: %v", err)
+	}
+	n.handleInternalStreamMessage("untrusted-peer", deniedShell)
+	if len(n.incomingJobSlots) != 0 {
+		t.Fatalf("expected denied shell request not to consume a slot, got %d", len(n.incomingJobSlots))
+	}
+
+	// Fill all incomingJobSlots.
+	for i := range maxIncomingJobSlots {
+		wire, err := codeexec.EncodeRequest(codeexec.Request{
+			JobID: "fill-" + string(rune('a'+i)), Language: "python", Source: "print(1)",
+		})
+		if err != nil {
+			t.Fatalf("EncodeRequest failed: %v", err)
+		}
+		n.handleCodeStreamMessage("allowed-peer", wire)
+	}
+	if len(n.incomingJobSlots) != maxIncomingJobSlots {
+		t.Fatalf("expected %d occupied slots, got %d", maxIncomingJobSlots, len(n.incomingJobSlots))
+	}
+
+	// Extra code and shell requests while full must not execute.
+	overflowCode, err := codeexec.EncodeRequest(codeexec.Request{
+		JobID: "overflow-code", Language: "python", Source: "print(2)",
+	})
+	if err != nil {
+		t.Fatalf("EncodeRequest failed: %v", err)
+	}
+	n.handleCodeStreamMessage("allowed-peer", overflowCode)
+
+	overflowShell, err := remoteshell.EncodeRequest(remoteshell.ShellRequest{
+		ExecID: "overflow-shell", Command: "echo overflow",
+	})
+	if err != nil {
+		t.Fatalf("EncodeRequest failed: %v", err)
+	}
+	n.handleInternalStreamMessage("allowed-peer", overflowShell)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for exec.started.Load() < maxIncomingJobSlots && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := exec.started.Load(); got != maxIncomingJobSlots {
+		t.Fatalf("expected exactly %d started jobs, got %d", maxIncomingJobSlots, got)
+	}
+
+	close(exec.release)
+	deadline = time.Now().Add(2 * time.Second)
+	for len(n.incomingJobSlots) != 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(n.incomingJobSlots) != 0 {
+		t.Fatalf("expected all slots to be released, got %d still held", len(n.incomingJobSlots))
+	}
+}
+
+func TestNode_ReconnectSignaling_StoresAsyncClientOnTransientError(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to reserve ephemeral port: %v", err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	n, err := NewNode(NodeConfig{
+		NodeID:       "reconnect-leak-node",
+		PoolID:       "pool-leak",
+		StorageDir:   t.TempDir(),
+		StorageQuota: 10 * 1024 * 1024,
+	})
+	if err != nil {
+		t.Fatalf("NewNode failed: %v", err)
+	}
+	defer n.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := n.ReconnectSignaling(ctx, "ws://"+addr+"/ws"); err == nil {
+		t.Fatal("expected ReconnectSignaling against closed port to return an error")
+	}
+
+	n.mu.RLock()
+	sig := n.signaling
+	n.mu.RUnlock()
+	if sig == nil {
+		t.Fatal("expected async signaling client to be retained on transient dial error")
+	}
+
+	// Boot a hub on the same port later; the retained client should connect cleanly with zero duplicate collision.
+	hub, err := signaling.NewHub(addr)
+	if err != nil {
+		t.Fatalf("failed to start delayed signaling hub on %s: %v", addr, err)
+	}
+	defer hub.Close()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for !sig.IsConnected() && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !sig.IsConnected() {
+		t.Fatalf("expected retained async signaling client to connect once hub booted on %s", addr)
+	}
+	nodes, err := sig.QueryPeers(ctx)
+	if err != nil {
+		t.Fatalf("QueryPeers failed: %v", err)
+	}
+	count := 0
+	for _, id := range nodes {
+		if id == n.cfg.NodeID {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("expected node %q registered exactly once, got %d in %v", n.cfg.NodeID, count, nodes)
+	}
+
+	if err := n.Close(); err != nil {
+		t.Fatalf("Node.Close failed: %v", err)
+	}
+	if sig.IsConnected() {
+		t.Fatal("expected Node.Close to shut down retained async signaling client")
+	}
+}
+
+func TestNode_BlobAllowlistOverridesAllowPublicBlobFetch(t *testing.T) {
+	hub, err := signaling.NewHub("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("NewHub failed: %v", err)
+	}
+	defer hub.Close()
+
+	serverNode, err := NewNode(NodeConfig{
+		NodeID:               "blob-server",
+		PoolID:               "pool-blob-auth",
+		StorageDir:           t.TempDir(),
+		StorageQuota:         10 * 1024 * 1024,
+		SignalingURL:         hub.URL(),
+		AllowPublicBlobFetch: true,
+		BlobFetchAllowlist:   []string{"allowed-peer"},
+	})
+	if err != nil {
+		t.Fatalf("NewNode server failed: %v", err)
+	}
+	defer serverNode.Close()
+
+	unlistedNode, err := NewNode(NodeConfig{
+		NodeID:       "unlisted-peer",
+		PoolID:       "pool-blob-auth",
+		StorageDir:   t.TempDir(),
+		StorageQuota: 10 * 1024 * 1024,
+		SignalingURL: hub.URL(),
+	})
+	if err != nil {
+		t.Fatalf("NewNode unlisted failed: %v", err)
+	}
+	defer unlistedNode.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := serverNode.Start(ctx); err != nil {
+		t.Fatalf("serverNode.Start failed: %v", err)
+	}
+	if err := unlistedNode.Start(ctx); err != nil {
+		t.Fatalf("unlistedNode.Start failed: %v", err)
+	}
+
+	payload := []byte("restricted blob payload")
+	sum := sha256.Sum256(payload)
+	cid := hex.EncodeToString(sum[:])
+	if _, err := serverNode.PutBlob(cid, bytes.NewReader(payload)); err != nil {
+		t.Fatalf("serverNode.PutBlob failed: %v", err)
+	}
+
+	if _, err := unlistedNode.ConnectPeer(ctx, "blob-server"); err != nil {
+		t.Fatalf("ConnectPeer failed: %v", err)
+	}
+
+	fetchErr := unlistedNode.FetchChunk(ctx, "blob-server", cid, int64(len(payload)))
+	if fetchErr == nil || !strings.Contains(fetchErr.Error(), "blob fetch not authorized") {
+		t.Fatalf("expected unlisted peer FetchChunk to fail with 'blob fetch not authorized', got: %v", fetchErr)
+	}
+}
+
+func TestNode_ReconnectSignaling_ConcurrentSameURLNoLeak(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	var connCount atomic.Int32
+	conn1Arrived := make(chan struct{})
+	releaseConn1 := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+
+		idx := connCount.Add(1)
+		if idx == 1 {
+			close(conn1Arrived)
+			<-releaseConn1
+		}
+
+		chalPayload, _ := json.Marshal(protocol.ChallengePayload{Nonce: "nonce"})
+		_ = ws.WriteJSON(protocol.Envelope{Type: protocol.MsgChallenge, SenderID: "coordinator", Payload: chalPayload})
+
+		var regEnv protocol.Envelope
+		if err := ws.ReadJSON(&regEnv); err != nil {
+			return
+		}
+		ackPayload, _ := json.Marshal(protocol.RegisterAckPayload{NodeID: regEnv.SenderID})
+		_ = ws.WriteJSON(protocol.Envelope{Type: protocol.MsgRegisterAck, SenderID: "coordinator", TargetID: regEnv.SenderID, Payload: ackPayload})
+
+		for {
+			if _, _, err := ws.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+	n, err := NewNode(NodeConfig{
+		NodeID:       "same-url-race-node",
+		PoolID:       "pool-race",
+		StorageDir:   t.TempDir(),
+		StorageQuota: 10 * 1024 * 1024,
+	})
+	if err != nil {
+		t.Fatalf("NewNode failed: %v", err)
+	}
+	defer n.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	err1Ch := make(chan error, 1)
+	go func() {
+		err1Ch <- n.ReconnectSignaling(ctx, wsURL)
+	}()
+
+	select {
+	case <-conn1Arrived:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for first reconnect attempt")
+	}
+
+	// Second reconnect to the exact same URL completes while the first is still handshaking.
+	if err := n.ReconnectSignaling(ctx, wsURL); err != nil {
+		close(releaseConn1)
+		t.Fatalf("second ReconnectSignaling failed: %v", err)
+	}
+
+	n.mu.RLock()
+	winnerSig := n.signaling
+	n.mu.RUnlock()
+	if winnerSig == nil || !winnerSig.IsConnected() {
+		close(releaseConn1)
+		t.Fatal("expected second ReconnectSignaling client to be stored and connected")
+	}
+
+	close(releaseConn1)
+
+	select {
+	case err1 := <-err1Ch:
+		if err1 == nil || !strings.Contains(err1.Error(), "superseded") {
+			t.Fatalf("expected superseded error from first ReconnectSignaling, got: %v", err1)
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for first ReconnectSignaling to finish")
+	}
+
+	n.mu.RLock()
+	afterSig := n.signaling
+	n.mu.RUnlock()
+	if afterSig != winnerSig {
+		t.Fatal("expected superseded first ReconnectSignaling not to overwrite winner client")
+	}
+	if !winnerSig.IsConnected() {
+		t.Fatal("expected winning signaling client to remain connected")
+	}
+}
+
+func TestNode_ReconnectSignaling_CanceledCallDoesNotWipeNewerClient(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	stalledArrived := make(chan struct{})
+	var stalledOnce sync.Once
+	releaseStalled := make(chan struct{})
+
+	stalledSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+		stalledOnce.Do(func() { close(stalledArrived) })
+		<-releaseStalled
+	}))
+	defer func() {
+		close(releaseStalled)
+		stalledSrv.Close()
+	}()
+	stalledURL := "ws" + strings.TrimPrefix(stalledSrv.URL, "http") + "/ws"
+
+	hub, err := signaling.NewHub("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("NewHub failed: %v", err)
+	}
+	defer hub.Close()
+
+	peerNode, err := NewNode(NodeConfig{
+		NodeID:       "live-peer-after-cancel",
+		PoolID:       "pool-cancel-race",
+		StorageDir:   t.TempDir(),
+		StorageQuota: 10 * 1024 * 1024,
+		SignalingURL: hub.URL(),
+	})
+	if err != nil {
+		t.Fatalf("NewNode peer failed: %v", err)
+	}
+	defer peerNode.Close()
+
+	n, err := NewNode(NodeConfig{
+		NodeID:       "cancel-race-node",
+		PoolID:       "pool-cancel-race",
+		StorageDir:   t.TempDir(),
+		StorageQuota: 10 * 1024 * 1024,
+	})
+	if err != nil {
+		t.Fatalf("NewNode failed: %v", err)
+	}
+	defer n.Close()
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	err1Ch := make(chan error, 1)
+	go func() {
+		err1Ch <- n.ReconnectSignaling(ctx1, stalledURL)
+	}()
+
+	select {
+	case <-stalledArrived:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Call 1 to hit stalled signaling server")
+	}
+
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel2()
+	if err := peerNode.Start(ctx2); err != nil {
+		t.Fatalf("peerNode.Start failed: %v", err)
+	}
+	if err := n.ReconnectSignaling(ctx2, hub.URL()); err != nil {
+		t.Fatalf("Call 2 ReconnectSignaling failed: %v", err)
+	}
+
+	n.mu.RLock()
+	winnerSig := n.signaling
+	n.mu.RUnlock()
+	if winnerSig == nil || !winnerSig.IsConnected() {
+		t.Fatal("expected Call 2 signaling client to be active")
+	}
+
+	// Cancel Call 1 after Call 2 has bound its live client onto n.transport.
+	cancel1()
+	select {
+	case err1 := <-err1Ch:
+		if !errors.Is(err1, context.Canceled) {
+			t.Fatalf("expected context.Canceled from Call 1, got: %v", err1)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for canceled Call 1 to return")
+	}
+
+	n.mu.RLock()
+	afterSig := n.signaling
+	n.mu.RUnlock()
+	if afterSig != winnerSig || !afterSig.IsConnected() {
+		t.Fatal("expected Call 1 cancellation not to disturb Call 2 signaling client")
+	}
+
+	// Prove n.transport still holds Call 2's live signaling client by connecting to peerNode.
+	pc, err := n.ConnectPeer(ctx2, "live-peer-after-cancel")
+	if err != nil {
+		t.Fatalf("ConnectPeer failed after Call 1 canceled (transport signaling client was wiped?): %v", err)
+	}
+	_ = pc.Close()
+}

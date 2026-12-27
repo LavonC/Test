@@ -13,5 +13,6 @@ if [ -f "$BIN_PATH" ]; then
     exec "$BIN_PATH" "$@"
 else
     echo "Compiled binary not found. Running via go toolchain..."
+    cd "$SCRIPT_DIR"
     exec go run ./cmd/unicompute-gui "$@"
 fi

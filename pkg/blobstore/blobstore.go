@@ -1,11 +1,14 @@
+// Package blobstore provides a content-addressed local disk store with SHA-256 verification and quotas.
 package blobstore
 
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -62,17 +65,20 @@ type Store interface {
 
 // DiskBlobStore implements Store backed by the local filesystem with quota accounting.
 type DiskBlobStore struct {
-	mu         sync.RWMutex
-	rootDir    string
-	tmpDir     string
-	dataDir    string
-	quotaBytes int64
-	usedBytes  int64
-	blobs      map[string]BlobInfo
-	closed     bool
+	mu            sync.RWMutex
+	rootDir       string
+	tmpDir        string
+	dataDir       string
+	quotaBytes    int64
+	usedBytes     int64
+	reservedBytes int64
+	blobs         map[string]BlobInfo
+	checksums     map[string]string // persisted SHA-256 checksums for non-64-char blob IDs
+	closed        bool
 }
 
 var validBlobIDRegex = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
+var validLowerBlobIDRegex = regexp.MustCompile(`^[a-z0-9_-]{1,128}$`)
 
 // ValidateID ensures an ID conforms to the strict allowlist ^[a-zA-Z0-9_-]{1,128}$.
 func ValidateID(id string) error {
@@ -82,8 +88,19 @@ func ValidateID(id string) error {
 	return nil
 }
 
-func validateID(id string) error {
-	return ValidateID(id)
+// NormalizeID validates a blob ID and lowercases valid 64-character hex SHA-256 IDs.
+// Non-64-character IDs must already be lowercase to prevent case-collision ambiguities.
+func NormalizeID(id string) (string, error) {
+	if err := ValidateID(id); err != nil {
+		return "", err
+	}
+	if len(id) == 64 && IsHex(id) {
+		return strings.ToLower(id), nil
+	}
+	if !validLowerBlobIDRegex.MatchString(id) {
+		return "", ErrInvalidID
+	}
+	return id, nil
 }
 
 // NewDiskBlobStore initializes a new local blob store.
@@ -106,13 +123,23 @@ func NewDiskBlobStore(cfg Config) (*DiskBlobStore, error) {
 		return nil, fmt.Errorf("failed to create tmp dir: %w", err)
 	}
 
+	// Sweep any crash-orphaned staging files left in tmpDir from prior unclean exits.
+	if entries, err := os.ReadDir(tmpDir); err == nil {
+		for _, entry := range entries {
+			_ = os.RemoveAll(filepath.Join(tmpDir, entry.Name()))
+		}
+	}
+
 	s := &DiskBlobStore{
 		rootDir:    cfg.RootDir,
 		dataDir:    dataDir,
 		tmpDir:     tmpDir,
 		quotaBytes: cfg.QuotaBytes,
 		blobs:      make(map[string]BlobInfo),
+		checksums:  make(map[string]string),
 	}
+
+	s.loadChecksums()
 
 	// Scan existing files and rebuild index and usage
 	if err := s.scanExisting(); err != nil {
@@ -120,6 +147,60 @@ func NewDiskBlobStore(cfg Config) (*DiskBlobStore, error) {
 	}
 
 	return s, nil
+}
+
+func (s *DiskBlobStore) checksumsPath() string {
+	return filepath.Join(s.rootDir, "checksums.json")
+}
+
+func (s *DiskBlobStore) loadChecksums() {
+	data, err := os.ReadFile(s.checksumsPath())
+	if err != nil {
+		return
+	}
+	var loaded map[string]string
+	if err := json.Unmarshal(data, &loaded); err != nil {
+		return
+	}
+	for id, sum := range loaded {
+		if norm, err := NormalizeID(id); err == nil && len(sum) == 64 && IsHex(sum) {
+			s.checksums[norm] = strings.ToLower(sum)
+		}
+	}
+}
+
+func (s *DiskBlobStore) saveChecksumsLocked() error {
+	data, err := json.MarshalIndent(s.checksums, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(s.rootDir, "checksums-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, s.checksumsPath()); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func (s *DiskBlobStore) scanExisting() error {
@@ -130,8 +211,8 @@ func (s *DiskBlobStore) scanExisting() error {
 		if d.IsDir() {
 			return nil
 		}
-		id := d.Name()
-		if err := validateID(id); err != nil {
+		id, err := NormalizeID(d.Name())
+		if err != nil {
 			return nil
 		}
 		// Accept sharded path data/<id[:2]>/<id[2:4]>/<id> or legacy flat path data/<id>
@@ -148,7 +229,9 @@ func (s *DiskBlobStore) scanExisting() error {
 
 		sha := ""
 		if len(id) == 64 && isHex(id) {
-			sha = strings.ToLower(id)
+			sha = id
+		} else if persisted, ok := s.checksums[id]; ok && persisted != "" {
+			sha = persisted
 		} else {
 			f, err := os.Open(path)
 			if err == nil {
@@ -197,9 +280,11 @@ func (s *DiskBlobStore) resolveBlobPath(id string) string {
 // Put writes data atomically from reader to store. If id matches a SHA256 hex string,
 // it validates that the content hash matches id.
 func (s *DiskBlobStore) Put(id string, r io.Reader) (int64, error) {
-	if err := validateID(id); err != nil {
+	normID, err := NormalizeID(id)
+	if err != nil {
 		return 0, err
 	}
+	id = normID
 
 	s.mu.Lock()
 	if s.closed {
@@ -212,10 +297,6 @@ func (s *DiskBlobStore) Put(id string, r io.Reader) (int64, error) {
 		s.mu.Unlock()
 		return existing.Size, nil
 	}
-	remaining := s.quotaBytes - s.usedBytes
-	if remaining < 0 {
-		remaining = 0
-	}
 	s.mu.Unlock()
 
 	// Write to temporary file first for atomic commit
@@ -224,6 +305,20 @@ func (s *DiskBlobStore) Put(id string, r io.Reader) (int64, error) {
 		return 0, fmt.Errorf("failed to create temp file: %w", err)
 	}
 	tmpPath := tmpFile.Name()
+
+	var myReserved int64
+	releaseReservation := func() {
+		if myReserved > 0 {
+			s.mu.Lock()
+			s.reservedBytes -= myReserved
+			if s.reservedBytes < 0 {
+				s.reservedBytes = 0
+			}
+			myReserved = 0
+			s.mu.Unlock()
+		}
+	}
+	defer releaseReservation()
 	defer func() {
 		_ = os.Remove(tmpPath)
 	}()
@@ -231,16 +326,42 @@ func (s *DiskBlobStore) Put(id string, r io.Reader) (int64, error) {
 	hasher := sha256.New()
 	writer := io.MultiWriter(tmpFile, hasher)
 
-	// Stream with bounded quota monitoring: read at most remaining + 1 bytes
-	limitR := io.LimitReader(r, remaining+1)
-	written, err := io.Copy(writer, limitR)
-	if err != nil {
-		_ = tmpFile.Close()
-		return 0, fmt.Errorf("failed during write: %w", err)
-	}
-	if written > remaining {
-		_ = tmpFile.Close()
-		return 0, fmt.Errorf("%w: input exceeds available quota headroom (%d bytes)", ErrQuotaExceeded, remaining)
+	// Stream in bounded chunks, reserving staging bytes against quota headroom under s.mu
+	// so concurrent Put calls cannot spike tmp/ past available quota.
+	buf := make([]byte, 32*1024)
+	var written int64
+	for {
+		nr, readErr := r.Read(buf)
+		if nr > 0 {
+			s.mu.Lock()
+			if s.closed {
+				s.mu.Unlock()
+				_ = tmpFile.Close()
+				return 0, ErrStoreClosed
+			}
+			avail := max(s.quotaBytes-s.usedBytes-s.reservedBytes, 0)
+			if int64(nr) > avail {
+				s.mu.Unlock()
+				_ = tmpFile.Close()
+				return 0, fmt.Errorf("%w: input exceeds available quota headroom (%d bytes)", ErrQuotaExceeded, avail)
+			}
+			s.reservedBytes += int64(nr)
+			myReserved += int64(nr)
+			s.mu.Unlock()
+
+			if _, wErr := writer.Write(buf[:nr]); wErr != nil {
+				_ = tmpFile.Close()
+				return 0, fmt.Errorf("failed during write: %w", wErr)
+			}
+			written += int64(nr)
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			_ = tmpFile.Close()
+			return 0, fmt.Errorf("failed during write: %w", readErr)
+		}
 	}
 	if err := tmpFile.Sync(); err != nil {
 		_ = tmpFile.Close()
@@ -254,6 +375,14 @@ func (s *DiskBlobStore) Put(id string, r io.Reader) (int64, error) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if myReserved > 0 {
+		s.reservedBytes -= myReserved
+		if s.reservedBytes < 0 {
+			s.reservedBytes = 0
+		}
+		myReserved = 0
+	}
 
 	if s.closed {
 		return 0, ErrStoreClosed
@@ -292,15 +421,30 @@ func (s *DiskBlobStore) Put(id string, r io.Reader) (int64, error) {
 	}
 	s.blobs[id] = info
 	s.usedBytes += written
+	if len(id) != 64 || !isHex(id) {
+		s.checksums[id] = calculatedHash
+		if err := s.saveChecksumsLocked(); err != nil {
+			delete(s.checksums, id)
+			s.usedBytes -= written
+			if s.usedBytes < 0 {
+				s.usedBytes = 0
+			}
+			delete(s.blobs, id)
+			_ = os.Remove(targetPath)
+			return 0, fmt.Errorf("failed to persist checksums: %w", err)
+		}
+	}
 
 	return written, nil
 }
 
 // Get returns a reader for the requested blob ID.
 func (s *DiskBlobStore) Get(id string) (io.ReadCloser, error) {
-	if err := validateID(id); err != nil {
+	normID, err := NormalizeID(id)
+	if err != nil {
 		return nil, err
 	}
+	id = normID
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -325,9 +469,11 @@ func (s *DiskBlobStore) Get(id string) (io.ReadCloser, error) {
 
 // Has checks if a blob exists in store.
 func (s *DiskBlobStore) Has(id string) bool {
-	if err := validateID(id); err != nil {
+	normID, err := NormalizeID(id)
+	if err != nil {
 		return false
 	}
+	id = normID
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -341,9 +487,11 @@ func (s *DiskBlobStore) Has(id string) bool {
 
 // Delete removes a blob from store and reclaims quota.
 func (s *DiskBlobStore) Delete(id string) error {
-	if err := validateID(id); err != nil {
+	normID, err := NormalizeID(id)
+	if err != nil {
 		return err
 	}
+	id = normID
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -373,14 +521,22 @@ func (s *DiskBlobStore) Delete(id string) error {
 		s.usedBytes = 0
 	}
 	delete(s.blobs, id)
+	if _, ok := s.checksums[id]; ok {
+		delete(s.checksums, id)
+		if err := s.saveChecksumsLocked(); err != nil {
+			log.Printf("[WARN] blobstore failed to persist checksums after deleting %s: %v", id, err)
+		}
+	}
 	return nil
 }
 
 // Stat returns metadata about a stored blob.
 func (s *DiskBlobStore) Stat(id string) (BlobInfo, error) {
-	if err := validateID(id); err != nil {
+	normID, err := NormalizeID(id)
+	if err != nil {
 		return BlobInfo{}, err
 	}
+	id = normID
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -414,23 +570,26 @@ func (s *DiskBlobStore) List() ([]BlobInfo, error) {
 
 // Verify checks the cryptographic integrity of a stored blob against its SHA-256 hash.
 func (s *DiskBlobStore) Verify(id string) (bool, error) {
-	if err := validateID(id); err != nil {
+	normID, err := NormalizeID(id)
+	if err != nil {
 		return false, err
 	}
 
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-
 	if s.closed {
+		s.mu.RUnlock()
 		return false, ErrStoreClosed
 	}
 
-	info, ok := s.blobs[id]
+	info, ok := s.blobs[normID]
 	if !ok {
+		s.mu.RUnlock()
 		return false, ErrBlobNotFound
 	}
+	blobPath := s.resolveBlobPath(normID)
+	s.mu.RUnlock()
 
-	f, err := os.Open(s.resolveBlobPath(id))
+	f, err := os.Open(blobPath)
 	if err != nil {
 		return false, err
 	}
@@ -445,10 +604,10 @@ func (s *DiskBlobStore) Verify(id string) (bool, error) {
 	if info.SHA256 != "" && computed != info.SHA256 {
 		return false, nil
 	}
-	if len(id) == 64 && isHex(id) && computed != strings.ToLower(id) {
+	if len(normID) == 64 && isHex(normID) && computed != normID {
 		return false, nil
 	}
-	if info.SHA256 == "" && len(id) != 64 {
+	if info.SHA256 == "" && len(normID) != 64 {
 		return false, nil
 	}
 	return true, nil
@@ -471,6 +630,9 @@ func (s *DiskBlobStore) Scrub() ([]string, error) {
 	var corruptIDs []string
 	for _, id := range ids {
 		valid, err := s.Verify(id)
+		if err != nil && (errors.Is(err, ErrBlobNotFound) || (os.IsNotExist(err) && !s.Has(id))) {
+			continue
+		}
 		if err != nil || !valid {
 			s.mu.Lock()
 			if info, ok := s.blobs[id]; ok {
@@ -489,10 +651,7 @@ func (s *DiskBlobStore) Usage() StorageUsage {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	free := s.quotaBytes - s.usedBytes
-	if free < 0 {
-		free = 0
-	}
+	free := max(s.quotaBytes-s.usedBytes, 0)
 
 	return StorageUsage{
 		QuotaBytes:     s.quotaBytes,
@@ -516,7 +675,7 @@ func (s *DiskBlobStore) Close() error {
 // IsHex reports whether s consists exclusively of ASCII hexadecimal characters.
 func IsHex(s string) bool {
 	for _, c := range s {
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
 			return false
 		}
 	}

@@ -5,8 +5,10 @@
 #    so embedded or standalone UDP TURN relays cannot function here. UNICOMPUTE_TURN must remain "false";
 #    peers must establish direct P2P connections or configure an external TURN server (e.g., Coturn).
 
-# 3. Set UNICOMPUTE_AUTH_TOKEN as a secret environment variable in the Render dashboard so free-tier
-#    spin-downs do not generate ephemeral tokens and lock out connected worker nodes.
+# 3. Set UNICOMPUTE_AUTH_TOKEN as a secret environment variable in the Render dashboard; the coordinator
+#    requires it and refuses to start without it (unless -insecure-no-auth is passed explicitly).
+# 4. Free-tier instances use an ephemeral filesystem: TOFU pinned keys (UNICOMPUTE_PINNED_KEYS)
+#    reset on spin-down or redeploy unless backed by persistent storage (Render Persistent Disk on a paid plan).
 
 services:
   - type: web

@@ -1,8 +1,10 @@
 param(
     [string]$Id = "",
-    [string]$Signaling = "wss://unicompute-coordinator.onrender.com/ws",
+    [string]$Signaling = "ws://127.0.0.1:8080/ws",
     [int]$Port = 23080,
-    [switch]$Headless
+    [switch]$Headless,
+    [Parameter(ValueFromRemainingArguments = $true)]
+    [string[]]$ExtraArgs
 )
 
 $PSScriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -23,10 +25,30 @@ if (-not $guiExe) {
     if (Get-Command go -ErrorAction SilentlyContinue) {
         Write-Host "unicompute-gui.exe not found. Compiling GUI binary..." -ForegroundColor Yellow
         New-Item -ItemType Directory -Force -Path "$PSScriptRoot\bin" | Out-Null
+        $prevCgo = $env:CGO_ENABLED
         $env:CGO_ENABLED = "0"
-        & go build -o "$PSScriptRoot\bin\unicompute-gui.exe" "$PSScriptRoot\cmd\unicompute-gui"
-        if (Test-Path "$PSScriptRoot\bin\unicompute-gui.exe") {
-            $guiExe = "$PSScriptRoot\bin\unicompute-gui.exe"
+        $builtExe = "$PSScriptRoot\bin\unicompute-gui.exe"
+        try {
+            & go build -o $builtExe "$PSScriptRoot\cmd\unicompute-gui"
+            $buildExit = $LASTEXITCODE
+        } finally {
+            if ($null -eq $prevCgo) {
+                Remove-Item Env:CGO_ENABLED -ErrorAction SilentlyContinue
+            } else {
+                $env:CGO_ENABLED = $prevCgo
+            }
+        }
+        if ($buildExit -eq 0 -and (Test-Path $builtExe)) {
+            $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $cert) {
+                try {
+                    $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=UniCompute Dev" -CertStoreLocation "Cert:\CurrentUser\My" -ErrorAction SilentlyContinue
+                } catch {}
+            }
+            if ($cert) {
+                try { Set-AuthenticodeSignature -Certificate $cert -FilePath $builtExe -ErrorAction SilentlyContinue | Out-Null } catch {}
+            }
+            $guiExe = $builtExe
         }
     }
 }
@@ -41,6 +63,7 @@ $guiArgs = @("-port", "$Port")
 if ($Id) { $guiArgs += @("-id", $Id) }
 if ($Signaling) { $guiArgs += @("-signaling", $Signaling) }
 if ($Headless) { $guiArgs += @("-headless") }
+if ($ExtraArgs) { $guiArgs += $ExtraArgs }
 
 Write-Host "Starting unicompute-gui directly on port $Port..." -ForegroundColor Green
 & $guiExe @guiArgs

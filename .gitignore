@@ -20,4 +20,7 @@ bin/
 ui_extracted/
 
 GEMINI.md
+gitingest_*.txt
+repo_ingest_*.txt
+.serena/
 

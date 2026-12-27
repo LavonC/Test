@@ -1,3 +1,4 @@
+// Package watchdog monitors battery power and user activity to preempt background GPU jobs.
 package watchdog
 
 import (
@@ -9,10 +10,10 @@ import (
 type State string
 
 const (
-	StateRunning           State = "running"
-	StatePausedBattery     State = "paused_battery"
-	StatePausedUserActive  State = "paused_user_active"
-	StateStopped           State = "stopped"
+	StateRunning          State = "running"
+	StatePausedBattery    State = "paused_battery"
+	StatePausedUserActive State = "paused_user_active"
+	StateStopped          State = "stopped"
 )
 
 // Config configures the background hardware and activity watchdog.
@@ -33,7 +34,7 @@ type Status struct {
 	UserIdleDuration        time.Duration `json:"user_idle_duration"`
 	SustainedIdlePeriod     time.Duration `json:"sustained_idle_period"`
 	LastPauseReason         string        `json:"last_pause_reason,omitempty"`
-	LastPauseTime           time.Time     `json:"last_pause_time,omitempty"`
+	LastPauseTime           time.Time     `json:"last_pause_time,omitzero"`
 	InputTelemetryAvailable bool          `json:"input_telemetry_available"`
 }
 
@@ -49,6 +50,7 @@ type Watchdog struct {
 	doneChan   chan struct{}
 	started    bool
 	lastActive time.Time
+	platform   platformState
 }
 
 // NewWatchdog initializes a watchdog with custom pause and resume callbacks.

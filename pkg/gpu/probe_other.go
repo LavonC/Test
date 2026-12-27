@@ -5,7 +5,6 @@ package gpu
 import (
 	"context"
 	"os/exec"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -19,40 +18,67 @@ func ProbeHardware(ctx context.Context) (GPUProfile, error) {
 		Timestamp:         time.Now(),
 	}
 
-	// 1. Check for NVIDIA via nvidia-smi
+	// 1. Check for NVIDIA via nvidia-smi (split lines first, pick highest-VRAM GPU)
 	smiCmd := exec.CommandContext(ctx, "nvidia-smi", "--query-gpu=name,memory.total,memory.free,driver_version,temperature.gpu", "--format=csv,noheader,nounits")
 	smiOut, err := smiCmd.Output()
 	if err == nil {
-		parts := strings.Split(strings.TrimSpace(string(smiOut)), ",")
-		if len(parts) >= 4 {
+		if metrics, ok := parseNvidiaSMILinux(string(smiOut)); ok {
 			profile.Vendor = VendorNVIDIA
-			profile.DeviceName = strings.TrimSpace(parts[0])
-			totalMB, _ := strconv.ParseUint(strings.TrimSpace(parts[1]), 10, 64)
-			freeMB, _ := strconv.ParseUint(strings.TrimSpace(parts[2]), 10, 64)
-			profile.TotalVRAMBytes = totalMB * 1024 * 1024
-			profile.AvailableVRAMBytes = freeMB * 1024 * 1024
-			profile.DriverVersion = strings.TrimSpace(parts[3])
+			profile.DeviceName = metrics.name
+			profile.TotalVRAMBytes = metrics.totalMB * 1024 * 1024
+			profile.AvailableVRAMBytes = metrics.freeMB * 1024 * 1024
+			profile.DriverVersion = metrics.driverVersion
+			profile.TemperatureC = metrics.tempC
 			profile.CUDASupported = true
 			profile.SupportedBackends = append(profile.SupportedBackends, BackendCUDA)
+			return profile, nil
+		}
+	}
 
-			if len(parts) >= 5 {
-				temp, _ := strconv.ParseFloat(strings.TrimSpace(parts[4]), 64)
-				profile.TemperatureC = temp
+	// 2. Check for AMD via rocm-smi JSON output, falling back to /sys/class/drm VRAM files
+	rocmCmd := exec.CommandContext(ctx, "rocm-smi", "--showproductname", "--showmeminfo", "vram", "--showtemp", "--json")
+	rocmOut, rErr := rocmCmd.Output()
+	if rErr == nil {
+		metrics, parsedOK := parseROCmSMIJSON(rocmOut)
+		var drmTotal, drmAvail uint64
+		var drmOK bool
+		if !parsedOK || metrics.totalBytes == 0 {
+			drmTotal, drmAvail, drmOK = readDRMVRAM("/sys/class/drm", true)
+		}
+		if parsedOK || drmOK || strings.Contains(string(rocmOut), "Radeon") || strings.Contains(string(rocmOut), "AMD") {
+			profile.Vendor = VendorAMD
+			profile.DeviceName = "AMD ROCm Compatible Device"
+			profile.SupportedBackends = append(profile.SupportedBackends, BackendROCm)
+			if parsedOK {
+				if metrics.name != "" {
+					profile.DeviceName = metrics.name
+				}
+				if metrics.totalBytes > 0 {
+					profile.TotalVRAMBytes = metrics.totalBytes
+					if metrics.totalBytes > metrics.usedBytes {
+						profile.AvailableVRAMBytes = metrics.totalBytes - metrics.usedBytes
+					}
+				}
+				profile.TemperatureC = metrics.tempC
+				profile.DriverVersion = metrics.driverVersion
+			} else if strings.Contains(string(rocmOut), "Radeon") {
+				profile.DeviceName = "AMD Radeon GPU"
+			}
+			if profile.TotalVRAMBytes == 0 && drmOK {
+				profile.TotalVRAMBytes = drmTotal
+				profile.AvailableVRAMBytes = drmAvail
 			}
 			return profile, nil
 		}
 	}
 
-	// 2. Check for AMD via rocm-smi
-	rocmCmd := exec.CommandContext(ctx, "rocm-smi", "--showproductname", "--showdriverversion")
-	rocmOut, rErr := rocmCmd.Output()
-	if rErr == nil {
+	// 3. Fallback: inspect /sys/class/drm for AMD GPUs (vendor 0x1002) if rocm-smi is unavailable
+	if total, avail, ok := readDRMVRAM("/sys/class/drm", true); ok {
 		profile.Vendor = VendorAMD
-		profile.DeviceName = "AMD ROCm Compatible Device"
+		profile.DeviceName = "AMD GPU (DRM)"
+		profile.TotalVRAMBytes = total
+		profile.AvailableVRAMBytes = avail
 		profile.SupportedBackends = append(profile.SupportedBackends, BackendROCm)
-		if strings.Contains(string(rocmOut), "Radeon") {
-			profile.DeviceName = "AMD Radeon GPU"
-		}
 		return profile, nil
 	}
 

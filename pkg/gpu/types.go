@@ -1,3 +1,4 @@
+// Package gpu coordinates hardware probing, governance watchdogs, HIPIFY checks, and task execution for GPU workloads.
 package gpu
 
 import (
@@ -54,19 +55,6 @@ type GPUProfile struct {
 	Timestamp          time.Time          `json:"timestamp"`
 }
 
-// WatchdogStatus reports real-time power, battery, and student activity state.
-type WatchdogStatus struct {
-	State                   string        `json:"state"` // "running", "paused_battery", "paused_user_active", "stopped"
-	OnBattery               bool          `json:"on_battery"`
-	BatteryPercent          uint8         `json:"battery_percent"`
-	UserActive              bool          `json:"user_active"`
-	UserIdleDuration        time.Duration `json:"user_idle_duration"`
-	SustainedIdlePeriod     time.Duration `json:"sustained_idle_period"`
-	LastPauseReason         string        `json:"last_pause_reason,omitempty"`
-	LastPauseTime           time.Time     `json:"last_pause_time,omitempty"`
-	InputTelemetryAvailable bool          `json:"input_telemetry_available"`
-}
-
 // TaskCapsuleManifest describes a signed GPU workload archive.
 type TaskCapsuleManifest struct {
 	CapsuleID       string           `json:"capsule_id"`
@@ -86,13 +74,13 @@ type TaskCapsuleManifest struct {
 
 // GPUTaskRequest represents an incoming GPU computation request.
 type GPUTaskRequest struct {
-	JobID          string              `json:"job_id"`
-	Manifest       TaskCapsuleManifest `json:"manifest"`
-	SourceCode     string              `json:"source_code,omitempty"` // For native CUDA/HIP tasks
+	JobID          string               `json:"job_id"`
+	Manifest       TaskCapsuleManifest  `json:"manifest"`
+	SourceCode     string               `json:"source_code,omitempty"` // For native CUDA/HIP tasks
 	InputTensors   map[string][]float32 `json:"input_tensors,omitempty"`
-	CheckpointBlob string              `json:"checkpoint_blob,omitempty"` // Blob ID of initial checkpoint
-	TimeoutSeconds int                 `json:"timeout_seconds"`
-	ProcessID      int                 `json:"process_id,omitempty"`
+	CheckpointBlob string               `json:"checkpoint_blob,omitempty"` // Blob ID of initial checkpoint
+	TimeoutSeconds int                  `json:"timeout_seconds"`
+	ProcessID      int                  `json:"process_id,omitempty"`
 }
 
 // GPUTaskResponse represents the execution output of a GPU task.
