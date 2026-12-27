@@ -1124,7 +1124,7 @@ func (n *Node) ReconnectSignaling(ctx context.Context, newURL string) error {
 	n.fleetNodes = make(map[string]bool)
 
 	n.cfg.SignalingURL = newURL
-	tm, err := n.ensureTransportLocked()
+	_, err := n.ensureTransportLocked()
 	if err != nil {
 		n.mu.Unlock()
 		if oldSig != nil {
@@ -1139,7 +1139,11 @@ func (n *Node) ReconnectSignaling(ctx context.Context, newURL string) error {
 		if oldSig != nil {
 			_ = oldSig.Close()
 		}
-		tm.SetSignalingClient(nil)
+		n.mu.Lock()
+		if !n.closed && n.reconnectSeq == seq && n.transport != nil {
+			n.transport.SetSignalingClient(nil)
+		}
+		n.mu.Unlock()
 		return nil
 	}
 
@@ -1153,7 +1157,11 @@ func (n *Node) ReconnectSignaling(ctx context.Context, newURL string) error {
 	}
 
 	if err := ctx.Err(); err != nil {
-		tm.SetSignalingClient(nil)
+		n.mu.Lock()
+		if !n.closed && n.reconnectSeq == seq && n.transport != nil {
+			n.transport.SetSignalingClient(nil)
+		}
+		n.mu.Unlock()
 		return err
 	}
 
@@ -1175,7 +1183,11 @@ func (n *Node) ReconnectSignaling(ctx context.Context, newURL string) error {
 				_ = res.client.Close()
 			}
 		}()
-		tm.SetSignalingClient(nil)
+		n.mu.Lock()
+		if !n.closed && n.reconnectSeq == seq && n.transport != nil {
+			n.transport.SetSignalingClient(nil)
+		}
+		n.mu.Unlock()
 		return ctx.Err()
 	case res := <-resCh:
 		sigClient = res.client

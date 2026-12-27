@@ -194,4 +194,54 @@ func TestApplyLinuxTick_X11ActivityPauseResumeAndIgnore(t *testing.T) {
 			t.Fatal("expected status.UserActive to still report telemetry accurately")
 		}
 	})
+
+	t.Run("transient telemetry loss during StatePausedUserActive waits grace period", func(t *testing.T) {
+		pauses := 0
+		resumes := 0
+		w := NewWatchdog(Config{
+			UserActiveThreshold: 1 * time.Second,
+			ResumeGracePeriod:   10 * time.Second,
+		}, func(string) { pauses++ }, func() { resumes++ })
+
+		var acRestoredAt time.Time
+		t0 := time.Now()
+
+		// Pause on active user input
+		invokePause, _, invokeResume, _, _ := w.applyLinuxTick(t0, false, 100, true, 100*time.Millisecond, &acRestoredAt)
+		if !invokePause || invokeResume || w.state != StatePausedUserActive {
+			t.Fatalf("expected pause on active user, got pause=%v resume=%v state=%q", invokePause, invokeResume, w.state)
+		}
+
+		// Transient xprintidle failure (hasInputTelemetry=false) must NOT immediately unpause
+		_, _, invokeResume, _, _ = w.applyLinuxTick(t0.Add(200*time.Millisecond), false, 100, false, 0, &acRestoredAt)
+		if invokeResume || w.state != StatePausedUserActive {
+			t.Fatalf("expected transient telemetry loss not to immediately resume, got resume=%v state=%q", invokeResume, w.state)
+		}
+
+		// Still within grace period -> remains paused
+		_, _, invokeResume, _, _ = w.applyLinuxTick(t0.Add(9*time.Second), false, 100, false, 0, &acRestoredAt)
+		if invokeResume || w.state != StatePausedUserActive {
+			t.Fatalf("expected to remain paused during grace period on telemetry loss, got state=%q", w.state)
+		}
+
+		// Recovery showing user still active resets the sustained idle timer
+		_, _, invokeResume, _, _ = w.applyLinuxTick(t0.Add(9500*time.Millisecond), false, 100, true, 100*time.Millisecond, &acRestoredAt)
+		if invokeResume || w.state != StatePausedUserActive || !w.platform.sustainedIdleStart.IsZero() {
+			t.Fatalf("expected recovered active telemetry to reset sustainedIdleStart and stay paused")
+		}
+
+		// Permanently broken telemetry starts a fresh grace window at t0+10s and resumes at t0+20s (no deadlock)
+		_, _, invokeResume, _, _ = w.applyLinuxTick(t0.Add(10*time.Second), false, 100, false, 0, &acRestoredAt)
+		if invokeResume || w.state != StatePausedUserActive {
+			t.Fatalf("expected fresh grace period at t0+10s, got state=%q", w.state)
+		}
+		_, _, invokeResume, _, _ = w.applyLinuxTick(t0.Add(19900*time.Millisecond), false, 100, false, 0, &acRestoredAt)
+		if invokeResume || w.state != StatePausedUserActive {
+			t.Fatalf("expected to remain paused at 9.9s elapsed, got state=%q", w.state)
+		}
+		_, _, invokeResume, _, _ = w.applyLinuxTick(t0.Add(20*time.Second), false, 100, false, 0, &acRestoredAt)
+		if !invokeResume || w.state != StateRunning {
+			t.Fatalf("expected resume after grace period even if telemetry stays unavailable, got resume=%v state=%q", invokeResume, w.state)
+		}
+	})
 }

@@ -46,12 +46,27 @@ func parseEnvBool(key string, fallback bool) (bool, error) {
 	return b, nil
 }
 
-func validateConfig(turnMinPort, turnMaxPort int, authToken string, insecureNoAuth bool) error {
+func validateConfig(turnPort, turnMinPort, turnMaxPort int, authToken string, insecureNoAuth bool) error {
+	if turnPort < 0 || turnPort > 65535 {
+		return fmt.Errorf("invalid TURN port %d: port must be in 0..65535", turnPort)
+	}
 	if turnMinPort < 0 || turnMinPort > 65535 || turnMaxPort < 0 || turnMaxPort > 65535 {
 		return fmt.Errorf("invalid TURN port range %d-%d: ports must be in 0..65535", turnMinPort, turnMaxPort)
 	}
-	if turnMinPort > turnMaxPort {
+	if turnMinPort > 0 && turnMinPort < 1024 {
+		return fmt.Errorf("invalid TURN min port %d: privileged ports 1..1023 are not allowed", turnMinPort)
+	}
+	if turnMaxPort > 0 && turnMaxPort < 1024 {
+		return fmt.Errorf("invalid TURN max port %d: privileged ports 1..1023 are not allowed", turnMaxPort)
+	}
+	if turnMinPort > 0 && turnMaxPort > 0 && turnMinPort > turnMaxPort {
 		return fmt.Errorf("invalid TURN port range %d-%d: min port must be <= max port", turnMinPort, turnMaxPort)
+	}
+	if turnMinPort > 0 && turnMaxPort == 0 && turnMinPort > 49252 {
+		return fmt.Errorf("invalid TURN port range %d-49252 (default max): min port must be <= 49252", turnMinPort)
+	}
+	if turnMinPort == 0 && turnMaxPort > 0 && turnMaxPort < 49152 {
+		return fmt.Errorf("invalid TURN port range 49152-%d (default min): max port must be >= 49152", turnMaxPort)
 	}
 	if authToken == "" && !insecureNoAuth {
 		return fmt.Errorf("cluster auth token is required: set -auth-token or UNICOMPUTE_AUTH_TOKEN, or pass -insecure-no-auth explicitly for local development")
@@ -113,7 +128,7 @@ func main() {
 
 	flag.Parse()
 
-	if err := validateConfig(*turnMinPort, *turnMaxPort, *authToken, *insecureNoAuth); err != nil {
+	if err := validateConfig(*turnPort, *turnMinPort, *turnMaxPort, *authToken, *insecureNoAuth); err != nil {
 		log.Fatalf("[FATAL] %v\n", err)
 	}
 

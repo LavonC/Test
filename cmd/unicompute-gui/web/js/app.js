@@ -175,7 +175,6 @@ const state = {
     timeout: 10,
     gpuTaskType: 'inference',
     batches: 10,
-    gpuSourceCode: '',
   },
 
   vaultDatasets: [],
@@ -2677,7 +2676,6 @@ document.addEventListener('input', (e) => {
   else if (el.id === 'ctSource') state.createForm.source = el.value;
   else if (el.id === 'ctStdin') state.createForm.stdin = el.value;
   else if (el.id === 'ctBatches') state.createForm.batches = Number(el.value);
-  else if (el.id === 'ctGpuSource') state.createForm.gpuSourceCode = el.value;
   else if (el.id === 'setCoordUrl') state.settingsDraft.coordinatorURL = el.value;
   else if (el.id === 'setAuthToken') state.settingsDraft.authToken = el.value;
 });

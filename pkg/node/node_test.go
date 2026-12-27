@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1383,6 +1384,19 @@ func TestStubNode_PutBlobAlignment(t *testing.T) {
 	if stub.StorageUsage().UsedBytes != usedBefore {
 		t.Fatalf("duplicate PutBlob double-counted UsedBytes: before=%d after=%d", usedBefore, stub.StorageUsage().UsedBytes)
 	}
+
+	// TransferChunk normalizes uppercase 64-char SHA-256 ID and rejects invalid IDs
+	peer := NewStubNode("stub-align-peer", 1024)
+	stub.ConnectStub(peer)
+	if err := stub.TransferChunk(context.Background(), "stub-align-peer", upperCID); err != nil {
+		t.Fatalf("TransferChunk uppercase SHA-256 failed: %v", err)
+	}
+	if !peer.HasBlob(upperCID) {
+		t.Fatalf("expected peer to have transferred uppercase SHA-256 blob %s", upperCID)
+	}
+	if err := stub.TransferChunk(context.Background(), "stub-align-peer", "../escape"); !errors.Is(err, blobstore.ErrInvalidID) {
+		t.Fatalf("TransferChunk invalid ID expected ErrInvalidID, got %v", err)
+	}
 }
 
 func TestNode_ExecuteRemoteCode_AllowlistAndLimits(t *testing.T) {
@@ -2114,4 +2128,109 @@ func TestNode_ReconnectSignaling_ConcurrentSameURLNoLeak(t *testing.T) {
 	if !winnerSig.IsConnected() {
 		t.Fatal("expected winning signaling client to remain connected")
 	}
+}
+
+func TestNode_ReconnectSignaling_CanceledCallDoesNotWipeNewerClient(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	stalledArrived := make(chan struct{})
+	var stalledOnce sync.Once
+	releaseStalled := make(chan struct{})
+
+	stalledSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+		stalledOnce.Do(func() { close(stalledArrived) })
+		<-releaseStalled
+	}))
+	defer func() {
+		close(releaseStalled)
+		stalledSrv.Close()
+	}()
+	stalledURL := "ws" + strings.TrimPrefix(stalledSrv.URL, "http") + "/ws"
+
+	hub, err := signaling.NewHub("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("NewHub failed: %v", err)
+	}
+	defer hub.Close()
+
+	peerNode, err := NewNode(NodeConfig{
+		NodeID:       "live-peer-after-cancel",
+		PoolID:       "pool-cancel-race",
+		StorageDir:   t.TempDir(),
+		StorageQuota: 10 * 1024 * 1024,
+		SignalingURL: hub.URL(),
+	})
+	if err != nil {
+		t.Fatalf("NewNode peer failed: %v", err)
+	}
+	defer peerNode.Close()
+
+	n, err := NewNode(NodeConfig{
+		NodeID:       "cancel-race-node",
+		PoolID:       "pool-cancel-race",
+		StorageDir:   t.TempDir(),
+		StorageQuota: 10 * 1024 * 1024,
+	})
+	if err != nil {
+		t.Fatalf("NewNode failed: %v", err)
+	}
+	defer n.Close()
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	err1Ch := make(chan error, 1)
+	go func() {
+		err1Ch <- n.ReconnectSignaling(ctx1, stalledURL)
+	}()
+
+	select {
+	case <-stalledArrived:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Call 1 to hit stalled signaling server")
+	}
+
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel2()
+	if err := peerNode.Start(ctx2); err != nil {
+		t.Fatalf("peerNode.Start failed: %v", err)
+	}
+	if err := n.ReconnectSignaling(ctx2, hub.URL()); err != nil {
+		t.Fatalf("Call 2 ReconnectSignaling failed: %v", err)
+	}
+
+	n.mu.RLock()
+	winnerSig := n.signaling
+	n.mu.RUnlock()
+	if winnerSig == nil || !winnerSig.IsConnected() {
+		t.Fatal("expected Call 2 signaling client to be active")
+	}
+
+	// Cancel Call 1 after Call 2 has bound its live client onto n.transport.
+	cancel1()
+	select {
+	case err1 := <-err1Ch:
+		if !errors.Is(err1, context.Canceled) {
+			t.Fatalf("expected context.Canceled from Call 1, got: %v", err1)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for canceled Call 1 to return")
+	}
+
+	n.mu.RLock()
+	afterSig := n.signaling
+	n.mu.RUnlock()
+	if afterSig != winnerSig || !afterSig.IsConnected() {
+		t.Fatal("expected Call 1 cancellation not to disturb Call 2 signaling client")
+	}
+
+	// Prove n.transport still holds Call 2's live signaling client by connecting to peerNode.
+	pc, err := n.ConnectPeer(ctx2, "live-peer-after-cancel")
+	if err != nil {
+		t.Fatalf("ConnectPeer failed after Call 1 canceled (transport signaling client was wiped?): %v", err)
+	}
+	_ = pc.Close()
 }

@@ -36,14 +36,15 @@ import (
 )
 
 const (
-	bootstrapCodeTTL  = 30 * time.Second
-	sessionCookieName = "uc_session"
-	maxTaskOutputCap  = 64 * 1024
-	wsReadLimitBytes  = 4096
-	wsPongWait        = 60 * time.Second
-	wsPingPeriod      = 25 * time.Second
-	wsWriteWait       = 2 * time.Second
-	wsSendBufferCap   = 128
+	bootstrapCodeTTL         = 30 * time.Second
+	headlessBootstrapCodeTTL = 3 * time.Minute
+	sessionCookieName        = "uc_session"
+	maxTaskOutputCap         = 64 * 1024
+	wsReadLimitBytes         = 4096
+	wsPongWait               = 60 * time.Second
+	wsPingPeriod             = 25 * time.Second
+	wsWriteWait              = 2 * time.Second
+	wsSendBufferCap          = 128
 )
 
 type wsClient struct {
@@ -97,7 +98,6 @@ type ServerState struct {
 	fleetCacheAuthToken string
 	startTime           time.Time
 	allowRemoteGUI      bool
-	taskSeq             atomic.Uint64
 	tasksMu             sync.RWMutex
 	tasks               []ClusterTask
 }
@@ -195,6 +195,15 @@ func (s *ServerState) SetCodeExecConfig(enabled bool, allowlist []string) {
 
 // IssueBootstrapCode creates a single-use 30s bootstrap code exchanged via GET /auth/bootstrap.
 func (s *ServerState) IssueBootstrapCode() string {
+	return s.IssueBootstrapCodeWithTTL(bootstrapCodeTTL)
+}
+
+// IssueBootstrapCodeWithTTL creates a single-use bootstrap code valid for ttl exchanged via GET /auth/bootstrap.
+// Non-positive ttl values fall back to bootstrapCodeTTL.
+func (s *ServerState) IssueBootstrapCodeWithTTL(ttl time.Duration) string {
+	if ttl <= 0 {
+		ttl = bootstrapCodeTTL
+	}
 	var raw [16]byte
 	_, _ = rand.Read(raw[:])
 	code := hex.EncodeToString(raw[:])
@@ -205,7 +214,7 @@ func (s *ServerState) IssueBootstrapCode() string {
 			delete(s.bootstrapCodes, k)
 		}
 	}
-	s.bootstrapCodes[code] = now.Add(bootstrapCodeTTL)
+	s.bootstrapCodes[code] = now.Add(ttl)
 	s.bootstrapMu.Unlock()
 	return code
 }
@@ -394,10 +403,6 @@ func NewServerState(n *node.Node, nCfg node.NodeConfig, gpuEnabled bool, gCfg gp
 	})
 
 	return s
-}
-
-func (s *ServerState) nextTaskJobID() string {
-	return fmt.Sprintf("#JOB-%d", 8100+s.taskSeq.Add(1))
 }
 
 // addTask prepends a new task to the global cluster task queue.
@@ -1221,7 +1226,7 @@ func (s *ServerState) handleGPUHipify(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Source string `json:"source"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Source == "" {
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.Source) == "" {
 		http.Error(w, "source code required", http.StatusBadRequest)
 		return
 	}
@@ -1398,7 +1403,7 @@ func (s *ServerState) handleCodeRun(w http.ResponseWriter, r *http.Request) {
 		Stdin    string `json:"stdin"`
 		Timeout  int    `json:"timeout"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Source == "" {
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.Source) == "" {
 		http.Error(w, "language and source required", http.StatusBadRequest)
 		return
 	}
@@ -1565,7 +1570,7 @@ func (s *ServerState) handleShellExec(w http.ResponseWriter, r *http.Request) {
 		PeerID  string `json:"peer_id"`
 		Command string `json:"command"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Command == "" {
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.Command) == "" {
 		http.Error(w, "command required", http.StatusBadRequest)
 		return
 	}
@@ -1771,7 +1776,7 @@ func (s *ServerState) handleStorageDel(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		BlobID string `json:"blob_id"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.BlobID == "" {
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.BlobID) == "" {
 		http.Error(w, "blob_id required", http.StatusBadRequest)
 		return
 	}

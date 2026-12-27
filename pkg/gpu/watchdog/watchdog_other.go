@@ -76,7 +76,14 @@ func (w *Watchdog) applyLinuxTick(now time.Time, onBattery bool, batteryPct uint
 	} else {
 		w.status.UserIdleDuration = 0
 		w.status.UserActive = false
-		w.platform.sustainedIdleStart = time.Time{}
+		if w.state == StatePausedUserActive {
+			if w.platform.sustainedIdleStart.IsZero() {
+				w.platform.sustainedIdleStart = now
+			}
+			sustainedIdleDuration = now.Sub(w.platform.sustainedIdleStart)
+		} else {
+			w.platform.sustainedIdleStart = time.Time{}
+		}
 	}
 
 	if onBattery {
@@ -123,9 +130,14 @@ func (w *Watchdog) applyLinuxTick(now time.Time, onBattery bool, batteryPct uint
 		acGraceElapsed = now.Sub(*acRestoredAt)
 	}
 	acReady := w.cfg.IgnoreBattery || (!onBattery && acGraceElapsed >= w.cfg.ResumeGracePeriod)
-	idleReady := !hasInputTelemetry || w.cfg.IgnoreUserActivity || (!userActive && sustainedIdleDuration >= w.cfg.ResumeGracePeriod)
-
+	idleReady := true
 	if hasInputTelemetry && !w.cfg.IgnoreUserActivity {
+		idleReady = !userActive && sustainedIdleDuration >= w.cfg.ResumeGracePeriod
+	} else if !hasInputTelemetry && w.state == StatePausedUserActive && !w.cfg.IgnoreUserActivity {
+		idleReady = sustainedIdleDuration >= w.cfg.ResumeGracePeriod
+	}
+
+	if (hasInputTelemetry || w.state == StatePausedUserActive) && !w.cfg.IgnoreUserActivity {
 		if !w.cfg.IgnoreBattery && !onBattery && acGraceElapsed < sustainedIdleDuration {
 			w.status.SustainedIdlePeriod = acGraceElapsed
 		} else {

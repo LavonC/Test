@@ -1381,3 +1381,292 @@ func TestClient_CloseAbortsBlockedConnectAndURLRaceSafe(t *testing.T) {
 		t.Fatal("connect() did not abort promptly after Close()")
 	}
 }
+
+func TestClient_PreservesEarlyEnvelopeBeforeRegisterAck(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	earlyPeerPub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("keygen failed: %v", err)
+	}
+	earlyPeerPubHex := hex.EncodeToString(earlyPeerPub)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+
+		chalPayload, _ := json.Marshal(protocol.ChallengePayload{Nonce: "early-env-nonce"})
+		if err := ws.WriteJSON(protocol.Envelope{
+			Type:     protocol.MsgChallenge,
+			SenderID: "coordinator",
+			Payload:  chalPayload,
+		}); err != nil {
+			return
+		}
+
+		var regEnv protocol.Envelope
+		if err := ws.ReadJSON(&regEnv); err != nil {
+			return
+		}
+
+		joinPayload, _ := json.Marshal(protocol.PeerEventPayload{
+			NodeID:    "early-peer",
+			PublicKey: earlyPeerPubHex,
+		})
+		if err := ws.WriteJSON(protocol.Envelope{
+			Type:     protocol.MsgPeerJoined,
+			SenderID: "coordinator",
+			Payload:  joinPayload,
+		}); err != nil {
+			return
+		}
+
+		offerPayload, _ := json.Marshal(map[string]string{"sdp": "early-offer-sdp"})
+		if err := ws.WriteJSON(protocol.Envelope{
+			Type:     protocol.MsgSDPOffer,
+			SenderID: "early-peer",
+			TargetID: regEnv.SenderID,
+			Payload:  offerPayload,
+		}); err != nil {
+			return
+		}
+
+		ackPayload, _ := json.Marshal(protocol.RegisterAckPayload{NodeID: regEnv.SenderID})
+		if err := ws.WriteJSON(protocol.Envelope{
+			Type:     protocol.MsgRegisterAck,
+			SenderID: "coordinator",
+			TargetID: regEnv.SenderID,
+			Payload:  ackPayload,
+		}); err != nil {
+			return
+		}
+
+		for {
+			if _, _, err := ws.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	var mu sync.Mutex
+	var received []protocol.Envelope
+	gotAll := make(chan struct{}, 1)
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+	client, err := NewClient(wsURL, "target-node", func(env protocol.Envelope) {
+		mu.Lock()
+		received = append(received, env)
+		count := len(received)
+		mu.Unlock()
+		if count == 3 {
+			select {
+			case gotAll <- struct{}{}:
+			default:
+			}
+		}
+	})
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+	defer client.Close()
+
+	select {
+	case <-gotAll:
+	case <-time.After(2 * time.Second):
+		mu.Lock()
+		n := len(received)
+		mu.Unlock()
+		t.Fatalf("timed out waiting for RegisterAck + early envelopes (got %d of 3)", n)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(received) != 3 {
+		t.Fatalf("expected 3 envelopes, got %d", len(received))
+	}
+	if received[0].Type != protocol.MsgRegisterAck {
+		t.Errorf("expected first envelope MsgRegisterAck, got %s", received[0].Type)
+	}
+	if received[1].Type != protocol.MsgPeerJoined {
+		t.Errorf("expected second envelope MsgPeerJoined, got %s", received[1].Type)
+	}
+	if received[2].Type != protocol.MsgSDPOffer || received[2].SenderID != "early-peer" {
+		t.Errorf("expected third envelope MsgSDPOffer from early-peer, got %+v", received[2])
+	}
+	if !strings.Contains(string(received[2].Payload), "early-offer-sdp") {
+		t.Errorf("expected early offer payload to be preserved, got %s", string(received[2].Payload))
+	}
+	gotPub, ok := client.GetPeerPublicKey("early-peer")
+	if !ok || hex.EncodeToString(gotPub) != earlyPeerPubHex {
+		t.Errorf("expected early-peer public key metadata to be processed, ok=%v", ok)
+	}
+}
+
+func TestHub_RegisterAckOrderBeforePeerJoinedAndFullSendChanFallback(t *testing.T) {
+	t.Run("real hub delivers RegisterAck before offer triggered by PeerJoined", func(t *testing.T) {
+		hub, err := NewHubWithConfig(HubConfig{
+			ListenAddr:     "127.0.0.1:0",
+			PinnedKeysPath: filepath.Join(t.TempDir(), "pinned.json"),
+		})
+		if err != nil {
+			t.Fatalf("NewHubWithConfig failed: %v", err)
+		}
+		defer hub.Close()
+
+		var peerAClient atomic.Pointer[Client]
+		pa, err := NewClient(hub.URL(), "peer-a", func(env protocol.Envelope) {
+			if env.Type != protocol.MsgPeerJoined {
+				return
+			}
+			var ev protocol.PeerEventPayload
+			if json.Unmarshal(env.Payload, &ev) == nil && ev.NodeID == "peer-b" {
+				if c := peerAClient.Load(); c != nil {
+					offerPayload, _ := json.Marshal(map[string]string{"sdp": "immediate-offer"})
+					_ = c.Send(protocol.Envelope{
+						Type:     protocol.MsgSDPOffer,
+						SenderID: "peer-a",
+						TargetID: "peer-b",
+						Payload:  offerPayload,
+					})
+				}
+			}
+		})
+		if err != nil {
+			t.Fatalf("NewClient peer-a failed: %v", err)
+		}
+		peerAClient.Store(pa)
+		defer pa.Close()
+
+		var mu sync.Mutex
+		var order []protocol.MessageType
+		gotOffer := make(chan struct{}, 1)
+		peerBClient, err := NewClient(hub.URL(), "peer-b", func(env protocol.Envelope) {
+			mu.Lock()
+			order = append(order, env.Type)
+			mu.Unlock()
+			if env.Type == protocol.MsgSDPOffer {
+				select {
+				case gotOffer <- struct{}{}:
+				default:
+				}
+			}
+		})
+		if err != nil {
+			t.Fatalf("NewClient peer-b failed: %v", err)
+		}
+		defer peerBClient.Close()
+
+		select {
+		case <-gotOffer:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for peer-b to receive offer from peer-a")
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(order) < 2 || order[0] != protocol.MsgRegisterAck || order[1] != protocol.MsgSDPOffer {
+			t.Fatalf("expected [MsgRegisterAck MsgSDPOffer], got %v", order)
+		}
+	})
+
+	t.Run("full sendChan still delivers MsgRegisterAck via direct write fallback", func(t *testing.T) {
+		upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+		hub := &Hub{
+			clients:       make(map[string]*clientConn),
+			activeConns:   make(map[*clientConn]struct{}),
+			pinnedKeys:    make(map[string]string),
+			maxClients:    MaxHubClients,
+			maxPinnedKeys: MaxHubPinnedKeys,
+		}
+		otherJoined := make(chan protocol.Envelope, 1)
+		otherConn := &clientConn{
+			nodeID:   "observer",
+			sendChan: make(chan []byte, 4),
+		}
+		hub.clients["observer"] = otherConn
+
+		doneReadPump := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ws, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			c := &clientConn{
+				conn:           ws,
+				sendChan:       make(chan []byte, 1),
+				hub:            hub,
+				done:           make(chan struct{}),
+				challengeNonce: "full-chan-nonce",
+			}
+			// Fill sendChan so readPump hits the direct-write fallback for MsgRegisterAck.
+			c.sendChan <- []byte(`{"type":"SDP_OFFER"}`)
+			hub.mu.Lock()
+			hub.activeConns[c] = struct{}{}
+			hub.mu.Unlock()
+			go func() {
+				defer close(doneReadPump)
+				c.readPump()
+			}()
+			<-c.done
+		}))
+		defer srv.Close()
+
+		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+		ws, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+		if err != nil {
+			t.Fatalf("dial failed: %v", err)
+		}
+		defer ws.Close()
+
+		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatalf("keygen failed: %v", err)
+		}
+		nodeID := "full-chan-node"
+		sig := ed25519.Sign(priv, []byte(nodeID+":full-chan-nonce"))
+		regPayload, _ := json.Marshal(protocol.RegisterPayload{
+			NodeID:    nodeID,
+			Nonce:     "full-chan-nonce",
+			PublicKey: hex.EncodeToString(pub),
+			Signature: hex.EncodeToString(sig),
+		})
+		if err := ws.WriteJSON(protocol.Envelope{
+			Type:     protocol.MsgRegister,
+			SenderID: nodeID,
+			Payload:  regPayload,
+		}); err != nil {
+			t.Fatalf("write register failed: %v", err)
+		}
+
+		_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var ackEnv protocol.Envelope
+		if err := ws.ReadJSON(&ackEnv); err != nil {
+			t.Fatalf("expected direct-write MsgRegisterAck when sendChan is full, got err: %v", err)
+		}
+		if ackEnv.Type != protocol.MsgRegisterAck || ackEnv.TargetID != nodeID {
+			t.Fatalf("unexpected envelope: %+v", ackEnv)
+		}
+
+		select {
+		case raw := <-otherConn.sendChan:
+			var env protocol.Envelope
+			if err := json.Unmarshal(raw, &env); err == nil {
+				otherJoined <- env
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected MsgPeerJoined broadcast to observer after MsgRegisterAck fallback write")
+		}
+		if ev := <-otherJoined; ev.Type != protocol.MsgPeerJoined {
+			t.Fatalf("expected MsgPeerJoined, got %+v", ev)
+		}
+		_ = ws.Close()
+		select {
+		case <-doneReadPump:
+		case <-time.After(2 * time.Second):
+			t.Fatal("readPump did not exit after client close")
+		}
+	})
+}

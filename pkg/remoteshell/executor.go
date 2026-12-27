@@ -1,4 +1,4 @@
-// language: Go, file: pkg/remoteshell/executor.go, runtime: Go 1.22+, target: Windows/Linux/macOS
+// language: Go, file: pkg/remoteshell/executor.go, runtime: Go 1.27, target: Windows/Linux/macOS
 
 package remoteshell
 

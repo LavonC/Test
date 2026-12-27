@@ -525,25 +525,6 @@ func (c *clientConn) readPump() {
 			shouldPersist := newlyPinned && c.hub.pinnedKeysPath != ""
 			c.nodeID = targetNodeID
 			c.hub.clients[c.nodeID] = c
-
-			// Broadcast peer joined notification to all OTHER nodes
-			joinPayload, _ := json.Marshal(protocol.PeerEventPayload{
-				NodeID:    c.nodeID,
-				PublicKey: normPubKey,
-			})
-			joinEnv, _ := json.Marshal(protocol.Envelope{
-				Type:     protocol.MsgPeerJoined,
-				SenderID: "coordinator",
-				Payload:  joinPayload,
-			})
-			for id, other := range c.hub.clients {
-				if id != c.nodeID {
-					select {
-					case other.sendChan <- joinEnv:
-					default:
-					}
-				}
-			}
 			turnURL := c.hub.turnURL
 			turnSecret := c.hub.turnSecret
 			turnTTL := c.hub.turnTTLSeconds
@@ -585,7 +566,38 @@ func (c *clientConn) readPump() {
 			select {
 			case c.sendChan <- data:
 			default:
+				c.writeMu.Lock()
+				_ = c.conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+				writeErr := c.conn.WriteMessage(websocket.TextMessage, data)
+				c.writeMu.Unlock()
+				if writeErr != nil {
+					log.Printf("[WARN] failed to deliver MsgRegisterAck to %s: %v", c.nodeID, writeErr)
+					return
+				}
 			}
+
+			// Broadcast peer joined notification to all OTHER nodes after enqueueing MsgRegisterAck.
+			joinPayload, _ := json.Marshal(protocol.PeerEventPayload{
+				NodeID:    c.nodeID,
+				PublicKey: normPubKey,
+			})
+			joinEnv, _ := json.Marshal(protocol.Envelope{
+				Type:     protocol.MsgPeerJoined,
+				SenderID: "coordinator",
+				Payload:  joinPayload,
+			})
+			c.hub.mu.RLock()
+			if current, ok := c.hub.clients[c.nodeID]; ok && current == c {
+				for id, other := range c.hub.clients {
+					if id != c.nodeID {
+						select {
+						case other.sendChan <- joinEnv:
+						default:
+						}
+					}
+				}
+			}
+			c.hub.mu.RUnlock()
 			continue
 		}
 
@@ -928,6 +940,7 @@ func (c *Client) connect() error {
 	// Wait synchronously for MsgRegisterAck before considering the connection registered.
 	ackDeadline := time.Now().Add(5 * time.Second)
 	var ackEnv protocol.Envelope
+	var earlyEnvs []protocol.Envelope
 	for {
 		_ = conn.SetReadDeadline(ackDeadline)
 		_, msg, err := conn.ReadMessage()
@@ -950,6 +963,11 @@ func (c *Client) connect() error {
 		if env.Type == protocol.MsgRegisterAck {
 			ackEnv = env
 			break
+		}
+		if len(earlyEnvs) < 32 {
+			earlyEnvs = append(earlyEnvs, env)
+		} else {
+			log.Printf("[WARN] signaling early envelope buffer full for node %s; dropping %s from %s", c.nodeID, env.Type, env.SenderID)
 		}
 	}
 	_ = conn.SetReadDeadline(time.Time{})
@@ -995,6 +1013,18 @@ func (c *Client) connect() error {
 	c.processIncomingMetadata(ackEnv)
 	if c.handler != nil {
 		c.handler(ackEnv)
+	}
+	for _, earlyEnv := range earlyEnvs {
+		c.processIncomingMetadata(earlyEnv)
+		if c.handler != nil {
+			select {
+			case c.inboundQueue <- earlyEnv:
+			case <-c.reconnectCtx.Done():
+				return nil
+			default:
+				log.Printf("[WARN] signaling inbound queue full for node %s; dropping early %s from %s", c.nodeID, earlyEnv.Type, earlyEnv.SenderID)
+			}
+		}
 	}
 	return nil
 }

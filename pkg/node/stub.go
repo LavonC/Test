@@ -279,19 +279,23 @@ func (s *StubNode) StorageUsage() blobstore.StorageUsage {
 }
 
 func (s *StubNode) TransferChunk(ctx context.Context, peerID string, chunkID string) error {
+	normID, err := blobstore.NormalizeID(chunkID)
+	if err != nil {
+		return err
+	}
 	s.mu.RLock()
 	peer, ok := s.Peers[peerID]
-	data, hasData := s.Storage[chunkID]
+	data, hasData := s.Storage[normID]
 	s.mu.RUnlock()
 
 	if !ok {
 		return fmt.Errorf("peer %s not connected", peerID)
 	}
 	if !hasData {
-		return fmt.Errorf("chunk %s not found", chunkID)
+		return fmt.Errorf("chunk %s not found", normID)
 	}
 
-	_, err := peer.PutBlob(chunkID, bytes.NewReader(data))
+	_, err = peer.PutBlob(normID, bytes.NewReader(data))
 	return err
 }
 

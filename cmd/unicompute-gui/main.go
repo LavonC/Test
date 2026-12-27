@@ -294,7 +294,7 @@ func run() error {
 	fmt.Printf(" Node ID:        %s\n", *nodeID)
 	fmt.Printf(" Coordinator:    %s\n", *signalingURL)
 	if *headless {
-		bootstrapURL := fmt.Sprintf("%s/auth/bootstrap?code=%s", guiURL, state.IssueBootstrapCode())
+		bootstrapURL := fmt.Sprintf("%s/auth/bootstrap?code=%s", guiURL, state.IssueBootstrapCodeWithTTL(headlessBootstrapCodeTTL))
 		fmt.Printf(" Bootstrap URL:  %s\n", bootstrapURL)
 		if *printSessionToken {
 			fmt.Printf(" Session Token:  %s\n", state.SessionToken())

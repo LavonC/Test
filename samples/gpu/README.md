@@ -38,6 +38,6 @@ This directory contains test kernels and workload inputs for validating **UniCom
 
 ### 4. Test Sandboxed Simulated ONNX Execution
 ```text
-> gpu-run onnx ./samples/gpu/test_model.json 10
+> gpu-run onnx ./samples/gpu/test_model.json
 ```
-*Expected*: Simulated pure-Go ONNX runner (`Simulated: true`) executes 10 training batches with checkpoint persistence inside the sandbox governance layer.
+*Expected*: Validates that `./samples/gpu/test_model.json` is valid JSON, forces `TaskType = "inference"` with sample input tensor `input: [1, 2, 3, 4]`, runs the pure-Go simulated ONNX **inference** runner (`Simulated: true`) in-process via `n.ExecuteGPUTask`, and prints the Job ID, status, execution time, and output tensors. (If an optional trailing batch count argument is supplied, it is ignored for `onnx` inference tasks.)

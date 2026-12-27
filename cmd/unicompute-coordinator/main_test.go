@@ -7,28 +7,42 @@ import (
 func TestValidateConfig(t *testing.T) {
 	cases := []struct {
 		name           string
+		turnPort       int
 		minPort        int
 		maxPort        int
 		authToken      string
 		insecureNoAuth bool
 		wantErr        bool
 	}{
-		{"valid with auth token", 49152, 49252, "secret", false, false},
-		{"valid insecure no auth", 0, 65535, "", true, false},
-		{"missing auth without insecure", 49152, 49252, "", false, true},
-		{"negative min port", -1, 49252, "secret", false, true},
-		{"min port above 65535", 70000, 70001, "secret", false, true},
-		{"negative max port", 0, -1, "secret", false, true},
-		{"max port above 65535", 49152, 65536, "secret", false, true},
-		{"inverted port range", 50000, 49000, "secret", false, true},
+		{"valid with auth token", 3478, 49152, 49252, "secret", false, false},
+		{"valid auto default relay ports", 0, 0, 0, "secret", false, false},
+		{"valid insecure no auth", 3478, 0, 65535, "", true, false},
+		{"missing auth without insecure", 3478, 49152, 49252, "", false, true},
+		{"negative turn port", -1, 49152, 49252, "secret", false, true},
+		{"turn port above 65535", 65536, 49152, 49252, "secret", false, true},
+		{"negative min port", 3478, -1, 49252, "secret", false, true},
+		{"min port above 65535", 3478, 70000, 70001, "secret", false, true},
+		{"negative max port", 3478, 0, -1, "secret", false, true},
+		{"max port above 65535", 3478, 49152, 65536, "secret", false, true},
+		{"privileged min port 1", 3478, 1, 49252, "secret", false, true},
+		{"privileged min port 1023", 3478, 1023, 49252, "secret", false, true},
+		{"privileged max port 80", 3478, 0, 80, "secret", false, true},
+		{"privileged max port 1023", 3478, 0, 1023, "secret", false, true},
+		{"non-privileged boundary 1024", 3478, 1024, 2048, "secret", false, false},
+		{"inverted port range", 3478, 50000, 49000, "secret", false, true},
+		{"min port exceeds default max 49252", 3478, 49253, 0, "secret", false, true},
+		{"min port within default max 49252", 3478, 49252, 0, "secret", false, false},
+		{"max port below default min 49152", 3478, 0, 20000, "secret", false, true},
+		{"max port 49151 below default min 49152", 3478, 0, 49151, "secret", false, true},
+		{"max port equals default min 49152", 3478, 0, 49152, "secret", false, false},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := validateConfig(tc.minPort, tc.maxPort, tc.authToken, tc.insecureNoAuth)
+			err := validateConfig(tc.turnPort, tc.minPort, tc.maxPort, tc.authToken, tc.insecureNoAuth)
 			if (err != nil) != tc.wantErr {
-				t.Fatalf("validateConfig(%d,%d,%q,%v) err=%v, wantErr=%v",
-					tc.minPort, tc.maxPort, tc.authToken, tc.insecureNoAuth, err, tc.wantErr)
+				t.Fatalf("validateConfig(%d,%d,%d,%q,%v) err=%v, wantErr=%v",
+					tc.turnPort, tc.minPort, tc.maxPort, tc.authToken, tc.insecureNoAuth, err, tc.wantErr)
 			}
 		})
 	}

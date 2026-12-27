@@ -279,7 +279,7 @@ func TestTasks_Endpoint(t *testing.T) {
 
 	// 3. Adding a task via server helper exposes it via GET /api/tasks including 0 duration_ms
 	s.addTask(ClusterTask{
-		JobID:       s.nextTaskJobID(),
+		JobID:       "code-test-0001",
 		ClassAd:     "Tier == 2",
 		TargetMatch: "PC-Node-09",
 		StageDAG:    "DAG_STAGE_TEST",
@@ -304,8 +304,8 @@ func TestTasks_Endpoint(t *testing.T) {
 	if res.Count != 1 {
 		t.Errorf("expected task count 1 after server addTask, got %d", res.Count)
 	}
-	if !strings.HasPrefix(res.Tasks[0].JobID, "#JOB-") {
-		t.Errorf("expected auto-generated #JOB- prefix, got %v", res.Tasks[0].JobID)
+	if res.Tasks[0].JobID != "code-test-0001" {
+		t.Errorf("expected JobID 'code-test-0001', got %v", res.Tasks[0].JobID)
 	}
 	if res.Tasks[0].ClassAd != "Tier == 2" {
 		t.Errorf("expected ClassAd 'Tier == 2', got %v", res.Tasks[0].ClassAd)
@@ -1819,31 +1819,91 @@ func TestAuthBootstrap_OneTimeCookieAndCSRF(t *testing.T) {
 }
 
 func TestTasks_MonotonicJobIDsNoCollision(t *testing.T) {
-	s, _, cleanup := setupTestServer(t, "ws://127.0.0.1:8080/ws")
+	s, mux, cleanup := setupTestServer(t, "ws://127.0.0.1:8080/ws")
 	defer cleanup()
+	if err := s.node.EnableGPU(gpu.ManagerConfig{
+		StorageDir:         filepath.Join(t.TempDir(), "gpu"),
+		IgnoreBattery:      true,
+		IgnoreUserActivity: true,
+	}); err != nil {
+		t.Fatalf("EnableGPU failed: %v", err)
+	}
 
-	const total = 65
+	token := s.SessionToken()
+	const perHandler = 25
+	const total = perHandler * 2
 	seen := make(map[string]bool)
 	var seenMu sync.Mutex
 	var wg sync.WaitGroup
-	for range total {
+
+	for range perHandler {
 		wg.Go(func() {
-			jobID := s.nextTaskJobID()
-			s.addTask(ClusterTask{
-				JobID:   jobID,
-				ClassAd: "Tier == 2",
-			})
-			seenMu.Lock()
-			if seen[jobID] {
-				t.Errorf("duplicate JobID detected: %s", jobID)
+			req := httptest.NewRequest(http.MethodPost, "/api/code/run", strings.NewReader(`{"peer_id":"local","language":"python","source":"print(1)"}`))
+			req.Header.Set("Authorization", "Bearer "+token)
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			var resp struct {
+				JobID string `json:"job_id"`
 			}
-			seen[jobID] = true
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || rec.Code != http.StatusServiceUnavailable || !strings.HasPrefix(resp.JobID, "code-") {
+				t.Errorf("unexpected /api/code/run response (status=%d): %s", rec.Code, rec.Body.String())
+				return
+			}
+			seenMu.Lock()
+			if seen[resp.JobID] {
+				t.Errorf("duplicate JobID detected: %s", resp.JobID)
+			}
+			seen[resp.JobID] = true
+			seenMu.Unlock()
+		})
+		wg.Go(func() {
+			req := httptest.NewRequest(http.MethodPost, "/api/gpu/run", strings.NewReader(`{"task_type":"inference","batches":1}`))
+			req.Header.Set("Authorization", "Bearer "+token)
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			var resp struct {
+				JobID string `json:"job_id"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || rec.Code != http.StatusOK || !strings.HasPrefix(resp.JobID, "gpu-job-") {
+				t.Errorf("unexpected /api/gpu/run response (status=%d): %s", rec.Code, rec.Body.String())
+				return
+			}
+			seenMu.Lock()
+			if seen[resp.JobID] {
+				t.Errorf("duplicate JobID detected: %s", resp.JobID)
+			}
+			seen[resp.JobID] = true
 			seenMu.Unlock()
 		})
 	}
 	wg.Wait()
 	if len(seen) != total {
 		t.Fatalf("expected %d unique JobIDs, got %d", total, len(seen))
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/tasks", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/tasks expected 200, got %d", rec.Code)
+	}
+	var res struct {
+		Tasks []ClusterTask `json:"tasks"`
+		Count int           `json:"count"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatalf("failed to decode /api/tasks: %v", err)
+	}
+	if res.Count != total {
+		t.Fatalf("expected %d recorded tasks, got %d", total, res.Count)
+	}
+	for _, task := range res.Tasks {
+		if !seen[task.JobID] {
+			t.Errorf("unexpected JobID in /api/tasks: %q", task.JobID)
+		}
 	}
 }
 
@@ -2241,5 +2301,69 @@ func TestPeerStream_MessageTooLargeReturns413(t *testing.T) {
 	mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("expected 413 Request Entity Too Large for oversized stream message, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestAPI_RejectsWhitespaceOnlyInputsWith400(t *testing.T) {
+	s, mux, cleanup := setupTestServer(t, "ws://127.0.0.1:8080/ws")
+	defer cleanup()
+
+	token := s.SessionToken()
+	cases := []struct {
+		name string
+		path string
+		body string
+	}{
+		{"shell exec whitespace command", "/api/shell/exec", `{"peer_id":"local","command":"   "}`},
+		{"code run whitespace source", "/api/code/run", `{"peer_id":"local","language":"python","source":" \t\n "}`},
+		{"gpu hipify whitespace source", "/api/gpu/hipify", `{"source":"   "}`},
+		{"storage del whitespace blob_id", "/api/storage/del", `{"blob_id":"   "}`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+			req.Header.Set("Authorization", "Bearer "+token)
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("POST %s with %s expected 400 Bad Request, got %d: %s", tc.path, tc.body, rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestBootstrapCode_WithTTL(t *testing.T) {
+	s, _, cleanup := setupTestServer(t, "ws://127.0.0.1:8080/ws")
+	defer cleanup()
+
+	before := time.Now()
+	code := s.IssueBootstrapCodeWithTTL(headlessBootstrapCodeTTL)
+	after := time.Now()
+
+	s.bootstrapMu.Lock()
+	exp, ok := s.bootstrapCodes[code]
+	s.bootstrapMu.Unlock()
+	if !ok {
+		t.Fatal("expected issued headless bootstrap code to be stored")
+	}
+	if exp.Before(before.Add(headlessBootstrapCodeTTL)) || exp.After(after.Add(headlessBootstrapCodeTTL)) {
+		t.Fatalf("unexpected headless bootstrap expiry %v (expected around %v + %v)", exp, before, headlessBootstrapCodeTTL)
+	}
+
+	for _, badTTL := range []time.Duration{0, -5 * time.Second} {
+		b := time.Now()
+		c := s.IssueBootstrapCodeWithTTL(badTTL)
+		a := time.Now()
+		s.bootstrapMu.Lock()
+		gotExp, exists := s.bootstrapCodes[c]
+		s.bootstrapMu.Unlock()
+		if !exists {
+			t.Fatalf("expected bootstrap code for ttl=%v to be stored", badTTL)
+		}
+		if gotExp.Before(b.Add(bootstrapCodeTTL)) || gotExp.After(a.Add(bootstrapCodeTTL)) {
+			t.Fatalf("expected ttl=%v to fall back to %v, got expiry %v", badTTL, bootstrapCodeTTL, gotExp)
+		}
 	}
 }
